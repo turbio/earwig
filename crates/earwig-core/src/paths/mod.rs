@@ -54,10 +54,6 @@ pub(crate) fn system_model_dirs() -> Vec<PathBuf> {
         .collect()
 }
 
-pub fn history_file() -> PathBuf {
-    os::data_dir().join("history.jsonl")
-}
-
 /// Portal restore tokens and similar, e.g. `$XDG_STATE_HOME/earwig`.
 pub fn state_dir() -> PathBuf {
     os::state_dir()

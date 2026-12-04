@@ -98,19 +98,12 @@ in
         return kind.strip() == "floating_con"
 
 
-    def history() -> str:
-        return machine.succeed("cat /home/alice/.local/share/earwig/history.jsonl 2>/dev/null || true")
-
-
     with machine.nested("EARWIG: the discard shortcut reaches sway while nothing is dictated"):
         assert status()["hotkey"]["discard"] == "Shift+Super+Space", status()["hotkey"]
         wait_status(lambda s: s["model"]["state"] == "ready", "the model", timeout=300)
         for floats in (True, False):
             machine.send_key(DISCARD_KEYS)
             retry(lambda _last_try: target_floats() == floats, timeout=td(seconds=30))
-
-    kept = history()
-
 
     def hold_hotkey() -> None:
         key("meta_l", True)
@@ -131,13 +124,12 @@ in
         wait_status(lambda s: s["state"]["state"] == "idle", "idle after the discard")
         assert not target_floats()
 
-    with machine.nested("EARWIG: neither dictation was inserted or kept in History"):
+    with machine.nested("EARWIG: neither dictation was inserted"):
         seen = [json.loads(line) for line in machine.succeed(f"cat {events}").splitlines()]
         states = [e["state"]["state"] for e in seen if e["event"] == "state"]
         assert "finalizing" not in states, states
         assert not [e for e in seen if e["event"] in ("inserted", "insert-failed")], seen
         assert machine.succeed("cat /tmp/out") == "", "foot got keys or text"
-        assert history() == kept
 
 
     ${common.dictation}

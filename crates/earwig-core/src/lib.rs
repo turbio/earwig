@@ -11,7 +11,6 @@ pub mod controller;
 pub mod desktop;
 pub mod engine;
 pub mod events;
-pub mod history;
 pub mod hooks;
 pub mod hotkey;
 pub mod insert;

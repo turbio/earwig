@@ -1,7 +1,7 @@
 //! The daemon's heart: one thread owns the dictation state and never blocks,
 //! so Release and Cancel land at once; everything else holds a [`Handle`].
 //! Workers: `earwig-engine` owns the [`Model`], `earwig-output` the
-//! [`Inserter`] (replacements, filter hook, insert, history, `on_insert`),
+//! [`Inserter`] (replacements, filter hook, insert, `on_insert`),
 //! `earwig-audio` the [`Capture`]. Results of an older (cancelled) recording
 //! are dropped.
 
@@ -17,7 +17,6 @@ use crate::engine::{EngineFactory, EngineOptions, Model, ModelInfo, Partial};
 use crate::events::{
     Command, DictationState, EmptyReason, Event, InsertMethod, ModelStatus, Status, UpdateState,
 };
-use crate::history::{History, HistoryEntry};
 use crate::hooks;
 use crate::insert::Inserter;
 use crate::models::{ModelError, ModelManager, ModelSpec};
@@ -42,7 +41,6 @@ pub type InserterFactory = dyn Fn(&InsertConfig) -> Box<dyn Inserter> + Send;
 pub struct Parts {
     pub config: ConfigStore,
     pub models: Arc<ModelManager>,
-    pub history: Arc<History>,
     pub engine: Arc<dyn EngineFactory>,
     /// Called at start, then on the output thread whenever `[insert]`
     /// changes.
@@ -108,7 +106,6 @@ pub(crate) struct Shared {
     pub status: RwLock<Status>,
     pub config: Arc<RwLock<ConfigStore>>,
     pub models: Arc<ModelManager>,
-    pub history: Arc<History>,
     pub engine: Arc<dyn EngineFactory>,
     /// The updater, in builds that update themselves.
     pub updates: Option<flume::Sender<update::Request>>,
@@ -171,10 +168,6 @@ impl Handle {
         self.shared.models.clone()
     }
 
-    pub fn history(&self) -> Arc<History> {
-        self.shared.history.clone()
-    }
-
     pub fn engine(&self) -> Arc<dyn EngineFactory> {
         self.shared.engine.clone()
     }
@@ -224,7 +217,6 @@ pub fn spawn_with_source(parts: Parts, source: Source) -> anyhow::Result<Handle>
     let Parts {
         config,
         models,
-        history,
         engine,
         inserter: build_inserter,
         hotkey_sources,
@@ -251,7 +243,6 @@ pub fn spawn_with_source(parts: Parts, source: Source) -> anyhow::Result<Handle>
         }),
         config: Arc::new(RwLock::new(config)),
         models,
-        history,
         engine: engine.clone(),
         updates: updates.as_ref().map(|_| updates_tx),
         relaunch: Mutex::new(None),
@@ -521,8 +512,6 @@ enum OutputJob {
 struct Delivery {
     id: u64,
     text: String,
-    duration_ms: u64,
-    model: String,
     config: Config,
     cancel: Arc<AtomicBool>,
 }
@@ -586,7 +575,7 @@ fn waits_for_access(config: &InsertConfig, inserter: &dyn Inserter) -> bool {
         && !crate::hotkey::keyboard_access()
 }
 
-/// Replace, filter, insert, record, announce.
+/// Replace, filter, insert, announce.
 fn deliver(inserter: &mut dyn Inserter, shared: &Shared, job: &Delivery) {
     if job.cancel.load(Ordering::Relaxed) {
         return;
@@ -602,20 +591,7 @@ fn deliver(inserter: &mut dyn Inserter, shared: &Shared, job: &Delivery) {
         });
         return;
     }
-    let result = inserter.insert(&text);
-    if job.config.history.enabled {
-        let entry = HistoryEntry {
-            at_ms: unix_ms(),
-            text: text.clone(),
-            duration_ms: job.duration_ms,
-            model: job.model.clone(),
-            method: result.as_ref().ok().copied(),
-        };
-        if let Err(e) = shared.history.append(entry) {
-            log::warn!("history: {e}");
-        }
-    }
-    let event = match result {
+    let event = match inserter.insert(&text) {
         Ok(method) => {
             log::info!(
                 "inserted {} characters via {method:?}",
@@ -995,17 +971,9 @@ impl Controller {
         }
         let cancel = Arc::new(AtomicBool::new(false));
         self.output_cancel = Some(cancel.clone());
-        let model = match self.model_status() {
-            ModelStatus::Missing { model }
-            | ModelStatus::Loading { model }
-            | ModelStatus::Ready { model, .. }
-            | ModelStatus::Failed { model, .. } => model.to_string(),
-        };
         let _ = self.output.send(OutputJob::Deliver(Box::new(Delivery {
             id,
             text,
-            duration_ms: self.duration_ms,
-            model,
             config: self.config(),
             cancel,
         })));
@@ -1109,9 +1077,6 @@ impl Controller {
             // Built on the output thread, between deliveries.
             self.insert_config = config.insert.clone();
             let _ = self.output.send(OutputJob::Rebuild(config.insert));
-        }
-        if let Err(e) = self.shared.history.set_limit(config.history.limit) {
-            log::warn!("history: {e}");
         }
         if let Some(updates) = &self.shared.updates {
             let _ = updates.send(update::Request::Reconfigured);
@@ -1342,7 +1307,6 @@ mod tests {
             let parts = Parts {
                 config,
                 models: Arc::new(ModelManager::new(dir.path().join("models"))),
-                history: Arc::new(History::open(dir.path().join("history.jsonl"), 50).unwrap()),
                 engine: Arc::new(FakeEngine {
                     live: live_models.clone(),
                     output,
@@ -1447,9 +1411,6 @@ mod tests {
         );
         d.state(DictationState::Idle);
         assert_eq!(d.calls.lock().unwrap().inserted, [TEXT]);
-        let history = d.handle.history().entries();
-        assert_eq!(history.len(), 1);
-        assert_eq!(history[0].method, Some(InsertMethod::InputMethod));
         assert_eq!(d.handle.status().state, DictationState::Idle);
     }
 
@@ -1488,11 +1449,10 @@ mod tests {
             "{after:?}"
         );
         assert_eq!(d.calls.lock().unwrap().inserted, Vec::<String>::new());
-        assert_eq!(d.handle.history().entries(), Vec::new());
     }
 
     #[test]
-    fn failed_insert_lands_on_clipboard_and_in_history() {
+    fn failed_insert_lands_on_clipboard() {
         let d = Daemon::start(true);
         d.handle.send(Command::Toggle);
         d.recording(true);
@@ -1511,10 +1471,6 @@ mod tests {
         assert!(on_clipboard);
         assert!(reason.contains("no focused text field"), "{reason}");
         assert_eq!(d.calls.lock().unwrap().clipboard, [TEXT]);
-        let history = d.handle.history().entries();
-        assert_eq!(history.len(), 1);
-        assert_eq!(history[0].text, TEXT);
-        assert_eq!(history[0].method, None);
     }
 
     /// Dictate the clip; returns what was inserted.
@@ -1530,7 +1486,7 @@ mod tests {
     }
 
     #[test]
-    fn a_replacement_made_while_running_reaches_the_insertion_and_history() {
+    fn a_replacement_made_while_running_reaches_the_insertion() {
         let d = Daemon::start(false);
         // As `earwig replacements add` does it, from its own process.
         let paths = d.handle.config().read().unwrap().paths().clone();
@@ -1546,10 +1502,6 @@ mod tests {
         assert_eq!(
             d.calls.lock().unwrap().inserted,
             ["hello from the real one"]
-        );
-        assert_eq!(
-            d.handle.history().entries()[0].text,
-            "hello from the real one"
         );
     }
 
@@ -1717,7 +1669,7 @@ mod tests {
 
         // Other settings leave it alone. The output thread takes jobs in
         // order, so a rebuild would come before this dictation's insertion.
-        edit(|c| c.history.limit = 20);
+        edit(|c| c.overlay.max_lines = 5);
         d.handle.send(Command::Toggle);
         d.recording(true);
         thread::sleep(Duration::from_millis(100));
@@ -1828,7 +1780,6 @@ mod tests {
         assert!(notice.is_some(), "{events:?}");
         assert!(notice.unwrap() < events.len() - 1);
         assert_eq!(d.calls.lock().unwrap().inserted, Vec::<String>::new());
-        assert_eq!(d.handle.history().entries(), Vec::new());
     }
 
     #[test]
@@ -1847,7 +1798,6 @@ mod tests {
         assert!(notice.is_some(), "{events:?}");
         assert!(notice.unwrap() < events.len() - 1);
         assert_eq!(d.calls.lock().unwrap().inserted, Vec::<String>::new());
-        assert_eq!(d.handle.history().entries(), Vec::new());
     }
 
     #[test]
@@ -1874,7 +1824,6 @@ mod tests {
         assert!(notice.is_some(), "{events:?}");
         assert!(notice.unwrap() < events.len() - 1);
         assert_eq!(d.calls.lock().unwrap().inserted, Vec::<String>::new());
-        assert_eq!(d.handle.history().entries(), Vec::new());
     }
 
     #[cfg(unix)]
@@ -1903,7 +1852,6 @@ mod tests {
         assert!(notice.is_some(), "{events:?}");
         assert!(notice.unwrap() < events.len() - 1);
         assert_eq!(d.calls.lock().unwrap().inserted, Vec::<String>::new());
-        assert_eq!(d.handle.history().entries(), Vec::new());
     }
 
     #[test]

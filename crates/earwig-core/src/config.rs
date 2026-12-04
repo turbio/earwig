@@ -25,7 +25,6 @@ pub struct Config {
     pub insert: InsertConfig,
     pub appearance: AppearanceConfig,
     pub overlay: OverlayConfig,
-    pub history: HistoryConfig,
     /// What earwig writes (the value) wherever the final text says a phrase
     /// (the key, as [`replacements::normalize`] spells it), before
     /// `hooks.filter` gets it. See [`replacements::apply`].
@@ -261,23 +260,6 @@ impl Default for OverlayConfig {
             border: 0.,
             animation: OverlayAnimation::default(),
             remember_position: false,
-        }
-    }
-}
-
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(default)]
-pub struct HistoryConfig {
-    pub enabled: bool,
-    /// Entries kept on disk; older ones are dropped.
-    pub limit: usize,
-}
-
-impl Default for HistoryConfig {
-    fn default() -> Self {
-        Self {
-            enabled: true,
-            limit: 50,
         }
     }
 }
@@ -565,10 +547,6 @@ fn schema_table() -> toml::Table {
             animation: OverlayAnimation::default(),
             remember_position: false,
         },
-        history: HistoryConfig {
-            enabled: false,
-            limit: 0,
-        },
         replacements: BTreeMap::new(),
         hooks: HooksConfig {
             filter: Vec::new(),
@@ -687,13 +665,13 @@ mod tests {
         let (_dir, mut store) = store("", "[overlay]\nposition = \"top\"\n");
         store
             .update(|c| {
-                c.history.limit = 10;
+                c.hotkey.hold_threshold_ms = 10;
                 c.overlay.position = OverlayPosition::Bottom;
             })
             .unwrap();
         let written = fs::read_to_string(&store.paths().user).unwrap();
-        assert_eq!(written.trim(), "[history]\nlimit = 10");
-        assert_eq!(store.config().history.limit, 10);
+        assert_eq!(written.trim(), "[hotkey]\nhold_threshold_ms = 10");
+        assert_eq!(store.config().hotkey.hold_threshold_ms, 10);
         assert_eq!(store.config().overlay.position, OverlayPosition::Top);
     }
 
@@ -752,7 +730,9 @@ mod tests {
     fn update_refuses_to_overwrite_a_broken_user_file() {
         let broken = "[audio]\nkeep_open = \"yes\"\n";
         let (_dir, mut store) = store(broken, "");
-        let err = store.update(|c| c.history.limit = 10).unwrap_err();
+        let err = store
+            .update(|c| c.hotkey.hold_threshold_ms = 10)
+            .unwrap_err();
         assert!(err.to_string().contains("config.toml"), "{err}");
         assert_eq!(fs::read_to_string(&store.paths().user).unwrap(), broken);
     }
@@ -808,21 +788,24 @@ url = \"ws://system:7313\"
 system_only = true
 ";
         let (_dir, mut store) = store(user, system);
-        // Reset known `audio.preroll_ms` to default and edit `history.limit`.
+        // Reset known `audio.preroll_ms` to default and edit `hotkey.hold_threshold_ms`.
         store
             .update(|c| {
-                c.history.limit = 10;
+                c.hotkey.hold_threshold_ms = 10;
                 c.audio.preroll_ms = AudioConfig::default().preroll_ms;
             })
             .unwrap();
         // A second update after reload must keep preserving them too.
-        store.update(|c| c.history.limit = 12).unwrap();
+        store.update(|c| c.hotkey.hold_threshold_ms = 12).unwrap();
 
         let written: toml::Table = fs::read_to_string(&store.paths().user)
             .unwrap()
             .parse()
             .unwrap();
-        assert_eq!(written["history"]["limit"].as_integer(), Some(12));
+        assert_eq!(
+            written["hotkey"]["hold_threshold_ms"].as_integer(),
+            Some(12)
+        );
         assert_eq!(written["audio"]["future_flag"].as_bool(), Some(true));
         assert!(
             written["audio"].get("preroll_ms").is_none(),
@@ -968,7 +951,7 @@ filter_timeout_ms = 5000
         assert!(store.is_replacement_locked("nix os"));
 
         // The next save drops the user's entry for it.
-        store.update(|c| c.history.limit = 10).unwrap();
+        store.update(|c| c.hotkey.hold_threshold_ms = 10).unwrap();
         let written = fs::read_to_string(&store.paths().user).unwrap();
         assert!(written.contains("\"get hub\" = \"GitHub\""), "{written}");
         assert!(!written.to_lowercase().contains("nix"), "{written}");
@@ -983,7 +966,7 @@ filter_timeout_ms = 5000
         assert!(store.is_replacement_locked("node"));
         assert!(!store.is_replacement_locked("node.js"));
 
-        store.update(|c| c.history.limit = 10).unwrap();
+        store.update(|c| c.hotkey.hold_threshold_ms = 10).unwrap();
         assert_eq!(table(&store), [("node", "Node"), ("node.js", "Node.js")]);
         let written = fs::read_to_string(&store.paths().user).unwrap();
         assert!(written.contains("\"node.js\" = \"Node.js\""), "{written}");

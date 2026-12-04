@@ -1,5 +1,4 @@
 TOKEN = "/home/alice/.local/state/earwig/remote-desktop.token"
-HISTORY = "/home/alice/.local/share/earwig/history.jsonl"
 # earwig's default GlobalShortcuts trigger, CTRL+space, in QEMU's key names.
 SHORTCUT = "ctrl-spc"
 REMOTE_DESKTOP = "Remote Desktop"
@@ -104,7 +103,7 @@ with subtest("EARWIG: a dictation while typing is refused says what to allow, an
     machine.screenshot("refused-overlay")
     assert failed["event"] == "insert-failed" and failed["on_clipboard"], failed
     assert "remote control" in failed["pill"].lower(), failed
-    machine.succeed(f"grep -qi 'brown fox' {HISTORY}")
+    assert "brown fox" in failed["text"].lower(), failed
     wait_for("GNOME's dialog again", lambda: REMOTE_DESKTOP in titles())
 
 with subtest("EARWIG: allowing remote interaction lets the next dictation in, without a restart"):

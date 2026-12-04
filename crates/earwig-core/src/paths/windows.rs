@@ -1,5 +1,5 @@
-//! Windows: settings in `%APPDATA%\earwig` (they roam), models, history and
-//! state in `%LOCALAPPDATA%\earwig` (they stay on the machine), machine-wide
+//! Windows: settings in `%APPDATA%\earwig` (they roam), models and state
+//! in `%LOCALAPPDATA%\earwig` (they stay on the machine), machine-wide
 //! files in `%ProgramData%\earwig`.
 
 use std::env;

@@ -1,7 +1,6 @@
-//! The settings window: General, Models, Replacements, History.
+//! The settings window: General, Models, Replacements.
 
 mod general;
-mod history;
 mod models;
 mod pill_preview;
 mod replacements;
@@ -25,7 +24,6 @@ use gpui_kit::{
 };
 
 use crate::ui::{UiState, config, no_model, theme};
-use history::HistoryPage;
 pub(crate) use models::ModelsPage;
 use pill_preview::PillPreview;
 use replacements::ReplacementsPage;
@@ -87,7 +85,6 @@ fn follow_system(window: AnyWindowHandle, cx: &App) {
 struct SettingsView {
     models: Entity<ModelsPage>,
     replacements: Entity<ReplacementsPage>,
-    history: Entity<HistoryPage>,
     pill: Entity<PillPreview>,
     shortcut: Entity<ShortcutField>,
     /// Models while dictation can't start, where that is put right; else General.
@@ -113,7 +110,6 @@ impl SettingsView {
         Self {
             models,
             replacements: cx.new(|cx| ReplacementsPage::new(window, cx)),
-            history: cx.new(|_| HistoryPage::default()),
             pill: cx.new(PillPreview::new),
             shortcut,
             first_page,
@@ -146,7 +142,6 @@ impl Render for SettingsView {
                                 general::page(&self.pill, &self.shortcut, &settings, cx),
                                 models::page(&self.models, &settings, cx),
                                 replacements::page(&self.replacements),
-                                history::page(&self.history, &self.replacements, &settings, cx),
                             ]),
                     )
                     // The version, and a newer one, at the foot of the sidebar.

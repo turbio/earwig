@@ -812,11 +812,9 @@ fn failure_text(on_clipboard: bool, not_allowed: bool) -> &'static str {
         (true, true) => {
             "Allow remote control in the desktop's dialog. The text is on the clipboard."
         }
-        (true, false) => {
-            "Allow remote control in the desktop's dialog. The text is saved in History."
-        }
+        (true, false) => "Allow remote control in the desktop's dialog. The text was not kept.",
         (false, true) => "Couldn't type into the app. The text is on the clipboard.",
-        (false, false) => "Couldn't insert the text. It is saved in History.",
+        (false, false) => "Couldn't insert the text or copy it to the clipboard.",
     }
 }
 

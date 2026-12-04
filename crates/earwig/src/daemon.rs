@@ -6,13 +6,11 @@ use std::sync::Arc;
 use std::thread;
 use std::time::Instant;
 
-use anyhow::Context as _;
 use earwig_core::audio::{self, Source};
 use earwig_core::config::{ConfigStore, InsertConfig};
 use earwig_core::controller::{self, Handle, Parts};
 use earwig_core::engine::{Backend, EngineFactory, EngineOptions};
 use earwig_core::events::{Command, Event, InsertMethod};
-use earwig_core::history::History;
 use earwig_core::insert::{self, InsertError, Inserter};
 use earwig_core::models::ModelManager;
 use earwig_core::{SAMPLE_RATE, desktop, hotkey, ipc, paths, permissions};
@@ -36,16 +34,12 @@ pub fn run(headless: bool, open_settings: bool) -> anyhow::Result<()> {
     }
     let settings = config.config().clone();
     let models = Arc::new(ModelManager::new(paths::models_dir()));
-    let history = Arc::new(
-        History::open(paths::history_file(), settings.history.limit)
-            .with_context(|| format!("opening {}", paths::history_file().display()))?,
-    );
     let engine: Arc<dyn EngineFactory> = Arc::new(TranscribeEngine::new());
     let caps = desktop::probe();
     let insert_caps = caps.clone();
     let inserter = Box::new(move |config: &InsertConfig| -> Box<dyn Inserter> {
         insert::auto(config, &insert_caps).unwrap_or_else(|e| {
-            log::warn!("no way to insert text in this session ({e:#}); dictations go to history");
+            log::warn!("no way to insert text in this session ({e:#}); dictations are lost");
             Box::new(Unavailable(format!("{e:#}")))
         })
     });
@@ -69,7 +63,6 @@ pub fn run(headless: bool, open_settings: bool) -> anyhow::Result<()> {
         Parts {
             config,
             models,
-            history,
             engine,
             inserter,
             hotkey_sources,
@@ -134,7 +127,7 @@ pub fn finish(handle: &Handle, socket: &Path, headless: bool) {
     }
 }
 
-/// Stand-in when nothing can insert text here: dictations fail and land in history.
+/// Stand-in when nothing can insert text here: every dictation fails.
 struct Unavailable(String);
 
 impl Inserter for Unavailable {

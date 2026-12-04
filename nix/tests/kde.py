@@ -1,5 +1,4 @@
 TOKEN = "/home/alice/.local/state/earwig/remote-desktop.token"
-HISTORY = "/home/alice/.local/share/earwig/history.jsonl"
 REMOTE_CONTROL = "Remote Control Requested"
 SHORTCUTS = "Global Shortcuts Requested"
 # KWin::Layer (src/effect/globals.h); zwlr_layer_shell_v1 overlay surfaces
@@ -129,7 +128,7 @@ with subtest("EARWIG: a dictation while typing is refused says what to allow, an
     failed = dictate_by_key("org.kde.kwrite", "05-refused-recording")
     assert failed["event"] == "insert-failed" and failed["on_clipboard"], failed
     assert "remote control" in failed["pill"].lower(), failed
-    machine.succeed(f"grep -qi 'brown fox' {HISTORY}")
+    assert "brown fox" in failed["text"].lower(), failed
     answer(REMOTE_CONTROL, None, "06-remote-control-allow")
     machine.wait_for_file(TOKEN, timeout=td(seconds=30))
 

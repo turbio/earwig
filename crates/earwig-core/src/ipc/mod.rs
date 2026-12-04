@@ -209,7 +209,6 @@ mod tests {
     use crate::controller::{Bus, Shared};
     use crate::engine::{EngineFactory, EngineOptions, Model};
     use crate::events::{DictationState, ModelStatus, Status};
-    use crate::history::History;
     use crate::models::{ModelManager, ModelSpec};
     use crate::spectrum::Feed;
     use crate::update;
@@ -253,7 +252,6 @@ mod tests {
             status: RwLock::new(status),
             config: Arc::new(RwLock::new(config)),
             models: Arc::new(ModelManager::new(dir.join("models"))),
-            history: Arc::new(History::open(dir.join("history.jsonl"), 5).unwrap()),
             engine: Arc::new(NoEngine),
             updates,
             relaunch: std::sync::Mutex::new(None),

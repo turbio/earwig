@@ -1,5 +1,5 @@
 //! The Replacements page: what earwig heard and what it writes instead, under
-//! a row that adds one. A History entry opens the same row beneath itself.
+//! a row that adds one.
 
 use std::sync::PoisonError;
 
@@ -11,8 +11,8 @@ use gpui_kit::component::setting::{SettingGroup, SettingItem, SettingPage};
 use gpui_kit::component::{ActiveTheme as _, Disableable as _, Icon, Sizable as _, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
-    AnyElement, App, AppContext as _, Context, Div, Entity, IntoElement, ParentElement as _,
-    Pixels, SharedString, Styled as _, Subscription, Window, div, px,
+    App, AppContext as _, Context, Div, Entity, IntoElement, ParentElement as _, Pixels,
+    SharedString, Styled as _, Subscription, Window, div, px,
 };
 
 use super::{LOCKED_HINT, spaced};
@@ -25,8 +25,6 @@ const ACTION: Pixels = px(72.);
 
 pub struct ReplacementsPage {
     row: AddRow,
-    /// The add row under a History entry, or what it added there.
-    fix: Option<Fix>,
 }
 
 /// Two fields and a button; Enter adds too.
@@ -34,26 +32,6 @@ struct AddRow {
     heard: Entity<InputState>,
     written: Entity<InputState>,
     _subscriptions: [Subscription; 2],
-}
-
-/// Where an add row is.
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Place {
-    Page,
-    History,
-}
-
-/// A History entry, by its time, getting a replacement.
-enum Fix {
-    Open {
-        entry: u64,
-        row: AddRow,
-    },
-    /// The row added one, as this line says.
-    Done {
-        entry: u64,
-        line: SharedString,
-    },
 }
 
 /// How the table stands on a phrase.
@@ -66,7 +44,7 @@ enum Standing {
 }
 
 impl AddRow {
-    fn new(place: Place, window: &mut Window, cx: &mut Context<ReplacementsPage>) -> Self {
+    fn new(window: &mut Window, cx: &mut Context<ReplacementsPage>) -> Self {
         let mut field = |placeholder: &'static str| {
             let input = cx.new(|cx| InputState::new(window, cx).placeholder(placeholder));
             let typed = cx.subscribe_in(
@@ -74,7 +52,7 @@ impl AddRow {
                 window,
                 move |page: &mut ReplacementsPage, _, event: &InputEvent, window, cx| match event {
                     InputEvent::Change => cx.notify(),
-                    InputEvent::PressEnter { .. } => page.add(place, window, cx),
+                    InputEvent::PressEnter { .. } => page.add(window, cx),
                     InputEvent::Focus | InputEvent::Blur => {}
                 },
             );
@@ -93,30 +71,13 @@ impl AddRow {
 impl ReplacementsPage {
     pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
         Self {
-            row: AddRow::new(Place::Page, window, cx),
-            fix: None,
+            row: AddRow::new(window, cx),
         }
     }
 
-    /// Open the add row under a History entry, or close the one open there.
-    fn fix(&mut self, entry: u64, window: &mut Window, cx: &mut Context<Self>) {
-        let open = matches!(&self.fix, Some(Fix::Open { entry: open, .. }) if *open == entry);
-        self.fix = (!open).then(|| {
-            let row = AddRow::new(Place::History, window, cx);
-            row.heard.update(cx, |input, cx| input.focus(window, cx));
-            Fix::Open { entry, row }
-        });
-        cx.notify();
-    }
-
-    /// Add what the row at `place` says, or go to the field it still lacks.
-    fn add(&mut self, place: Place, window: &mut Window, cx: &mut Context<Self>) {
-        let (row, entry) = match (place, &self.fix) {
-            (Place::Page, _) => (&self.row, None),
-            (Place::History, Some(Fix::Open { entry, row })) => (row, Some(*entry)),
-            (Place::History, _) => return,
-        };
-        let (heard_field, written_field) = (row.heard.clone(), row.written.clone());
+    /// Add what the row says, or go to the field it still lacks.
+    fn add(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let (heard_field, written_field) = (self.row.heard.clone(), self.row.written.clone());
         let heard = normalize(&heard_field.read(cx).value());
         let written = written_field.read(cx).value();
         let lacking = if heard.is_empty() {
@@ -140,15 +101,10 @@ impl ReplacementsPage {
         if !is_written(&heard, &written, cx) {
             return;
         }
-        if let Some(entry) = entry {
-            let line = format!("earwig now writes “{written}” for “{heard}”.").into();
-            self.fix = Some(Fix::Done { entry, line });
-        } else {
-            for field in [&heard_field, &written_field] {
-                field.update(cx, |input, cx| input.set_value("", window, cx));
-            }
-            heard_field.update(cx, |input, cx| input.focus(window, cx));
+        for field in [&heard_field, &written_field] {
+            field.update(cx, |input, cx| input.set_value("", window, cx));
         }
+        heard_field.update(cx, |input, cx| input.focus(window, cx));
         cx.notify();
     }
 }
@@ -173,7 +129,7 @@ fn table(view: &Entity<ReplacementsPage>, cx: &App) -> impl IntoElement + use<> 
     v_flex()
         .w_full()
         .gap_3()
-        .child(add_row(&view.read(cx).row, Place::Page, view, cx))
+        .child(add_row(&view.read(cx).row, view, cx))
         .when(locked.is_empty() && mine.is_empty(), |this| {
             this.child(note("No replacements yet."))
         })
@@ -265,21 +221,15 @@ fn arrow(cx: &App) -> impl IntoElement + use<> {
         .text_color(cx.theme().muted_foreground)
 }
 
-fn add_row(
-    row: &AddRow,
-    place: Place,
-    view: &Entity<ReplacementsPage>,
-    cx: &App,
-) -> impl IntoElement + use<> {
+fn add_row(row: &AddRow, view: &Entity<ReplacementsPage>, cx: &App) -> impl IntoElement + use<> {
     let phrase = normalize(&row.heard.read(cx).value());
     let standing = look_up(&phrase, cx);
     let ready =
         !phrase.is_empty() && row.written.read(cx).text().len() > 0 && standing != Standing::Locked;
-    let (id, label) = match (place, standing) {
-        (Place::Page, Standing::Mine) => ("add-replacement", "Change"),
-        (Place::Page, _) => ("add-replacement", "Add"),
-        (Place::History, Standing::Mine) => ("add-fix", "Change"),
-        (Place::History, _) => ("add-fix", "Add"),
+    let label = if standing == Standing::Mine {
+        "Change"
+    } else {
+        "Add"
     };
     let view = view.clone();
     v_flex()
@@ -304,14 +254,14 @@ fn add_row(
                         .child(Input::new(&row.written).aria_label("Written")),
                 )
                 .child(
-                    Button::new(id)
+                    Button::new("add-replacement")
                         .label(label)
                         .primary()
                         .w(ACTION)
                         .flex_shrink_0()
                         .disabled(!ready)
                         .on_click(move |_, window, cx| {
-                            view.update(cx, |page, cx| page.add(place, window, cx));
+                            view.update(cx, |page, cx| page.add(window, cx));
                         }),
                 ),
         )
@@ -324,38 +274,4 @@ fn add_row(
                     .child(LOCKED_HINT),
             )
         })
-}
-
-/// On a History entry: opens the add row under it.
-pub fn fix_button(
-    view: &Entity<ReplacementsPage>,
-    entry: u64,
-    ix: usize,
-) -> impl IntoElement + use<> {
-    let view = view.clone();
-    Button::new(("fix-history", ix))
-        .icon(IconName::Replace)
-        .ghost()
-        .xsmall()
-        .tooltip("Replace words")
-        .on_click(move |_, window, cx| {
-            view.update(cx, |page, cx| page.fix(entry, window, cx));
-        })
-}
-
-/// Under a History entry: the add row its button opened, or what that added.
-pub fn fix_row(view: &Entity<ReplacementsPage>, entry: u64, cx: &App) -> Option<AnyElement> {
-    match view.read(cx).fix.as_ref()? {
-        Fix::Open { entry: open, row } if *open == entry => {
-            Some(add_row(row, Place::History, view, cx).into_any_element())
-        }
-        Fix::Done { entry: done, line } if *done == entry => Some(
-            div()
-                .text_xs()
-                .text_color(cx.theme().muted_foreground)
-                .child(line.clone())
-                .into_any_element(),
-        ),
-        _ => None,
-    }
 }

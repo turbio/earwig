@@ -40,10 +40,9 @@ keeps getting wrong:
 "nix os" = "NixOS"
 ```
 
-Add to it in the settings window, under **Replacements** or from a transcript
-in **History**, or with `earwig replacements` (`list`,
-`add <heard> <written>`, `remove <heard>`). A running earwig uses the change
-from its next dictation.
+Add to it in the settings window, under **Replacements**, or with
+`earwig replacements` (`list`, `add <heard> <written>`, `remove <heard>`). A
+running earwig uses the change from its next dictation.
 
 The heard phrase matches whole words only, in any capitals and with any
 spaces between them, and the punctuation around it stays: `Get hub,` becomes
