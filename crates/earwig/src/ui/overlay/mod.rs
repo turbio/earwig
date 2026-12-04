@@ -900,7 +900,6 @@ pub(crate) fn header_row(
     status: Option<(&'static str, NoticeTone)>,
 ) -> Div {
     let tone_color = |tone| match tone {
-        NoticeTone::Muted => theme.muted_foreground,
         NoticeTone::Warning => theme.warning,
         NoticeTone::Danger => theme.danger,
     };

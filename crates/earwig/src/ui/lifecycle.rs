@@ -8,8 +8,6 @@ pub const NOTICE: Duration = Duration::from_millis(1800);
 /// Tone of an overlay notice's status badge.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum NoticeTone {
-    /// Informational (e.g. nothing heard).
-    Muted,
     /// Recoverable caution (e.g. silent mic).
     Warning,
     /// Failure (e.g. insertion failed, model not ready).
@@ -25,14 +23,6 @@ pub struct Notice {
 }
 
 impl Notice {
-    pub fn muted(status: &'static str, line: impl Into<String>) -> Self {
-        Self {
-            status,
-            line: line.into(),
-            tone: NoticeTone::Muted,
-        }
-    }
-
     pub fn warning(status: &'static str, line: impl Into<String>) -> Self {
         Self {
             status,
@@ -286,7 +276,7 @@ mod tests {
     fn a_new_notice_while_collapsing_an_earlier_notice_keeps_the_first_intact() {
         let clock = Clock(Instant::now());
         let first = Notice::danger("Not inserted", "First message.");
-        let second = Notice::muted("Nothing heard", "Second message.");
+        let second = Notice::warning("Silent mic", "Second message.");
         let mut life = Lifecycle::default();
         life.notice(first.clone(), clock.at(0));
         life.idle();
@@ -331,7 +321,7 @@ mod tests {
         // Likewise over a notice being shown.
         let (mut life, t) = finished(Duration::ZERO);
         life.notice(
-            Notice::muted("Nothing heard", "No speech detected."),
+            Notice::warning("Silent mic", "No sound reached the microphone."),
             t.at(50),
         );
         life.recording();

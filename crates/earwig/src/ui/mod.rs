@@ -332,10 +332,7 @@ fn empty_notice(reason: EmptyReason, mic_error: Option<&str>) -> Option<Notice> 
             Some(error) => Notice::danger("Microphone error", error),
             None => Notice::warning("Silent mic", "No sound reached the microphone."),
         }),
-        EmptyReason::NothingHeard => {
-            Some(Notice::muted("Nothing heard", "No speech was detected."))
-        }
-        EmptyReason::Filtered => None,
+        EmptyReason::NothingHeard | EmptyReason::Filtered => None,
     }
 }
 
@@ -676,10 +673,7 @@ mod tests {
                 "no default input device"
             ))
         );
-        assert_eq!(
-            empty_notice(EmptyReason::NothingHeard, None),
-            Some(Notice::muted("Nothing heard", "No speech was detected."))
-        );
+        assert_eq!(empty_notice(EmptyReason::NothingHeard, None), None);
         assert_eq!(empty_notice(EmptyReason::Filtered, None), None);
 
         assert_eq!(
