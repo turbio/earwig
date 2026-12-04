@@ -211,7 +211,6 @@ fn reserved(hotkey: &Hotkey, os: Os) -> Option<&'static str> {
             (&[Alt], Key::Tab, "switches windows"),
             (&[Alt], Key::Escape, "switches windows"),
             (&[Alt], Key::F(4), "closes windows"),
-            (&[Alt], Key::Space, "opens the window menu"),
             (&[Ctrl], Key::Escape, "opens the Start menu"),
             (&[Ctrl, Alt], Key::Delete, "is reserved by Windows"),
             (&[Ctrl, Shift], Key::Escape, "opens Task Manager"),
@@ -221,7 +220,6 @@ fn reserved(hotkey: &Hotkey, os: Os) -> Option<&'static str> {
             (&[Super], Key::Tab, "switches windows"),
             (&[Alt], Key::F(4), "closes windows"),
             (&[Alt], Key::F(2), "opens the run dialog"),
-            (&[Alt], Key::Space, "opens the window menu or launcher"),
             (&[Super], Key::Letter('L'), "locks the screen"),
             (&[Ctrl, Alt], Key::Delete, "is reserved by the system"),
             (&[Ctrl, Alt], Key::Backspace, "may end the session"),
@@ -294,9 +292,10 @@ mod tests {
         assert_eq!(check("Super+Space", Os::Linux, "GNOME"), Check::Fine);
         assert_eq!(check("Option+Space", Os::Mac, ""), Check::Fine);
         assert_eq!(check("Ctrl+Space", Os::Windows, ""), Check::Fine);
-        for key in ["RightCtrl", "Ctrl+Alt+Space"] {
+        for key in ["RightCtrl", "Ctrl+Alt+Space", "Alt+Space"] {
             assert_eq!(check(key, Os::Windows, ""), Check::Fine, "{key}");
         }
+        assert_eq!(check("Alt+Space", Os::Linux, "KDE"), Check::Fine);
         assert_eq!(check("RightCmd", Os::Mac, ""), Check::Fine);
         assert_eq!(check("RightAlt", Os::Mac, ""), Check::Fine);
         // Old choices with a catch stay usable.
