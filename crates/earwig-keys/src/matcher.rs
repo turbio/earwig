@@ -4,7 +4,10 @@
 //! The discard shortcut is matched the same way, but only while a dictation is in progress; a
 //! modifier added to the held hotkey (Shift to `Super+Space`) can make it too.
 
+use std::time::Instant;
+
 use crate::Event;
+use crate::hold::{Hold, Holder};
 use crate::hotkey::Hotkey;
 use crate::key::{Held, Key};
 
@@ -22,6 +25,18 @@ pub(crate) struct Action {
     /// Keep the edge from other apps.
     pub swallow: bool,
     pub mask: Mask,
+    pub withheld: Withheld,
+}
+
+// the hold key's press, kept back till we know if it's a tap
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum Withheld {
+    #[default]
+    No,
+    // swallow this edge but hang on to it
+    Keep,
+    // send the one we kept, then this edge
+    Send,
 }
 
 /// A lone Alt or Super release opens the menu bar, Start or a launcher, so after a swallowed key
@@ -38,9 +53,15 @@ pub(crate) enum Mask {
 
 #[derive(Debug)]
 pub(crate) struct Matcher {
+    hotkey: Option<Press>,
+    hold: Option<Holder>,
+    /// Gets the edges the hotkey and the hold key leave.
+    discard: Option<Press>,
+}
+
+#[derive(Debug)]
+struct Press {
     hotkey: Hotkey,
-    /// The discard shortcut's own matcher, which gets the edges the hotkey leaves.
-    discard: Option<Box<Self>>,
     /// The trigger is down and [`Event::Pressed`] went out.
     active: bool,
     /// Another key went down while the lone modifiers were held.
@@ -48,19 +69,35 @@ pub(crate) struct Matcher {
 }
 
 impl Matcher {
-    pub(crate) fn new(hotkey: Hotkey, discard: Option<Hotkey>) -> Self {
+    pub(crate) fn new(hotkey: Option<Hotkey>, discard: Option<Hotkey>, hold: Option<Hold>) -> Self {
         Self {
-            hotkey,
-            discard: discard.map(|discard| Box::new(Self::new(discard, None))),
-            active: false,
-            chorded: false,
+            hotkey: hotkey.map(Press::new),
+            hold: hold.map(Holder::new),
+            discard: discard.map(Press::new),
         }
     }
 
-    /// The hotkey and the discard shortcut.
-    pub(crate) fn hotkeys(&self) -> (&Hotkey, Option<&Hotkey>) {
-        let discard = self.discard.as_ref().map(|discard| &discard.hotkey);
-        (&self.hotkey, discard)
+    /// The hotkey, the discard shortcut and the hold key.
+    pub(crate) fn hotkeys(&self) -> (Option<&Hotkey>, Option<&Hotkey>, Option<&Hold>) {
+        (
+            self.hotkey.as_ref().map(|press| &press.hotkey),
+            self.discard.as_ref().map(|press| &press.hotkey),
+            self.hold.as_ref().map(Holder::hold),
+        )
+    }
+
+    pub(crate) fn deadline(&self) -> Option<Instant> {
+        self.hold.as_ref().and_then(Holder::deadline)
+    }
+
+    pub(crate) fn fire(&mut self) -> Action {
+        self.hold.as_mut().map(Holder::fire).unwrap_or_default()
+    }
+
+    pub(crate) fn forget_pending(&mut self) {
+        if let Some(hold) = &mut self.hold {
+            hold.forget_pending();
+        }
     }
 
     /// `key` is `None` for keys earwig can't name; `held` is the other modifiers down. The discard
@@ -72,34 +109,78 @@ impl Matcher {
         held: Held,
         dictating: bool,
     ) -> Action {
-        let action = if self.hotkey.is_modifier_only() {
-            self.modifiers_alone(key, edge, held)
-        } else {
-            self.with_key(key, edge, held)
+        let mut action = match &mut self.hotkey {
+            Some(press) => press.edge(key, edge, held),
+            None => Action::default(),
         };
+        let pressed = self.hotkey.as_ref().is_some_and(|press| press.active);
+        // whichever of the two started the dictation is the one that ends it
+        if let Some(hold) = self
+            .hold
+            .as_mut()
+            .filter(|hold| !pressed || !hold.is_idle())
+        {
+            if hold.is_held() {
+                action.event = None;
+            }
+            let holding = hold.edge(key, edge, held);
+            action = Action {
+                event: holding.event.or(action.event),
+                swallow: action.swallow || holding.swallow,
+                mask: if action.mask == Mask::None {
+                    holding.mask
+                } else {
+                    action.mask
+                },
+                withheld: holding.withheld,
+            };
+        }
         let Some(discard) = self
             .discard
             .as_mut()
-            .filter(|_| action == Action::default())
+            .filter(|_| action.event.is_none() && !action.swallow)
         else {
             return action;
         };
         let added = key.filter(|key| key.modifier().is_some() && edge == Edge::Down);
         if let Some(added) = added
-            && self.active
-            && !self.hotkey.is_modifier_only()
-            && discard.hotkey.trigger() == self.hotkey.trigger()
+            && let Some(press) = &self.hotkey
+            && press.active
+            && !press.hotkey.is_modifier_only()
+            && discard.hotkey.trigger() == press.hotkey.trigger()
             && discard.hotkey.modifiers_match(held.with(added))
         {
-            return event(Event::Discard);
+            return Action {
+                event: Some(Event::Discard),
+                ..action
+            };
         }
         if !dictating && !discard.active {
             return action;
         }
-        let action = discard.edge(key, edge, held, false);
+        let discarding = discard.edge(key, edge, held);
         Action {
-            event: (action.event == Some(Event::Pressed)).then_some(Event::Discard),
-            ..action
+            event: (discarding.event == Some(Event::Pressed)).then_some(Event::Discard),
+            withheld: action.withheld,
+            ..discarding
+        }
+    }
+}
+
+impl Press {
+    fn new(hotkey: Hotkey) -> Self {
+        Self {
+            hotkey,
+            active: false,
+            chorded: false,
+        }
+    }
+
+    fn edge(&mut self, key: Option<Key>, edge: Edge, held: Held) -> Action {
+        if self.hotkey.is_modifier_only() {
+            self.modifiers_alone(key, edge, held)
+        } else {
+            self.with_key(key, edge, held)
         }
     }
 
@@ -145,12 +226,12 @@ impl Matcher {
                 self.active = true;
                 Action {
                     event: Some(Event::Pressed),
-                    swallow: true,
                     mask: if self.hotkey.needs_mask() {
                         Mask::After
                     } else {
                         Mask::None
                     },
+                    ..swallow
                 }
             }
             (Edge::Down | Edge::Repeat, true) => swallow,
@@ -176,6 +257,8 @@ fn event(event: Event) -> Action {
 
 #[cfg(test)]
 mod tests {
+    use std::time::Duration;
+
     use super::*;
     use crate::key::{Modifier, Side};
 
@@ -195,7 +278,7 @@ mod tests {
     impl Keyboard {
         fn new(hotkey: &str) -> Self {
             Self {
-                matcher: Matcher::new(hotkey.parse().unwrap(), None),
+                matcher: Matcher::new(hotkey.parse().ok(), None, None),
                 held: Held::default(),
                 dictating: false,
             }
@@ -203,7 +286,7 @@ mod tests {
 
         fn discarding(hotkey: &str, discard: &str) -> Self {
             Self {
-                matcher: Matcher::new(hotkey.parse().unwrap(), Some(discard.parse().unwrap())),
+                matcher: Matcher::new(hotkey.parse().ok(), discard.parse().ok(), None),
                 ..Self::new(hotkey)
             }
         }
@@ -393,6 +476,7 @@ mod tests {
         event: None,
         swallow: true,
         mask: Mask::None,
+        withheld: Withheld::No,
     };
 
     #[test]
@@ -433,8 +517,8 @@ mod tests {
             discard,
             Action {
                 event: Some(Event::Discard),
-                swallow: true,
-                mask: Mask::After
+                mask: Mask::After,
+                ..SWALLOW
             }
         );
         // The dictation is gone; its modifiers go up first.
@@ -495,5 +579,160 @@ mod tests {
             keyboard.events(&shift_after),
             [Event::Pressed, Event::Chord]
         );
+    }
+
+    fn holding(hotkey: &str, hold: &str) -> Keyboard {
+        let hold: Hotkey = hold.parse().unwrap();
+        let shifted = hold.with_shift();
+        Keyboard {
+            matcher: Matcher::new(
+                hotkey.parse().ok(),
+                None,
+                Some(Hold {
+                    discard: Some(shifted).filter(|shifted| *shifted != hold),
+                    hotkey: hold,
+                    after: Duration::from_millis(400),
+                }),
+            ),
+            ..Keyboard::new("F24")
+        }
+    }
+
+    const KEEP: Action = Action {
+        withheld: Withheld::Keep,
+        ..SWALLOW
+    };
+    const SEND: Action = Action {
+        swallow: false,
+        withheld: Withheld::Send,
+        ..SWALLOW
+    };
+
+    #[test]
+    fn a_tap_of_the_hold_key_still_types_it() {
+        let mut keyboard = holding("Super+Space", "Space");
+        assert!(keyboard.matcher.deadline().is_none());
+        assert_eq!(keyboard.down(Key::Space), KEEP);
+        assert!(keyboard.matcher.deadline().is_some());
+        assert_eq!(keyboard.edge(Key::Space, Repeat), SWALLOW);
+        assert_eq!(keyboard.up(Key::Space), SEND);
+        assert!(keyboard.matcher.deadline().is_none());
+        assert_eq!(keyboard.matcher.fire(), Action::default(), "too late");
+    }
+
+    #[test]
+    fn the_hold_key_held_dictates_until_its_release_and_types_nothing() {
+        let mut keyboard = holding("Super+Space", "Space");
+        keyboard.down(Key::Space);
+        assert_eq!(keyboard.matcher.fire(), event(Event::Held));
+        assert!(keyboard.matcher.deadline().is_none());
+        assert_eq!(keyboard.edge(Key::Space, Repeat), SWALLOW);
+        assert_eq!(keyboard.down(Key::Letter('A')), Action::default());
+        assert_eq!(keyboard.up(Key::Letter('A')), Action::default());
+        let release = keyboard.up(Key::Space);
+        assert_eq!(
+            (release.event, release.swallow, release.withheld),
+            (Some(Event::Released), true, Withheld::No)
+        );
+    }
+
+    #[test]
+    fn the_next_key_while_typing_fast_sends_the_hold_key_first() {
+        let mut keyboard = holding("Super+Space", "Space");
+        keyboard.down(Key::Letter('A'));
+        assert_eq!(keyboard.down(Key::Space), KEEP);
+        assert_eq!(keyboard.up(Key::Letter('A')), Action::default());
+        assert_eq!(keyboard.down(Key::Letter('B')), SEND);
+        assert!(keyboard.matcher.deadline().is_none());
+        assert_eq!(keyboard.edge(Key::Space, Repeat), Action::default());
+        assert_eq!(keyboard.up(Key::Space), Action::default());
+        assert_eq!(keyboard.down(Key::Space), KEEP);
+        assert_eq!(keyboard.down(LEFT_SHIFT), SEND, "a capital next");
+        keyboard.up(Key::Space);
+        assert_eq!(keyboard.down(Key::Space), Action::default(), "Shift held");
+    }
+
+    #[test]
+    fn a_modifier_let_go_before_its_hold_is_up_sends_the_key() {
+        let mut keyboard = holding("F9", "Super+Space");
+        keyboard.down(LEFT_SUPER);
+        assert_eq!(keyboard.down(Key::Space), KEEP);
+        assert_eq!(keyboard.up(LEFT_SUPER), SEND);
+        assert_eq!(keyboard.up(Key::Space), Action::default());
+        keyboard.down(LEFT_SUPER);
+        keyboard.down(Key::Space);
+        assert_eq!(keyboard.matcher.fire().mask, Mask::After);
+    }
+
+    #[test]
+    fn the_hotkey_works_as_ever_beside_the_hold_key() {
+        let mut keyboard = holding("Super+Space", "Space");
+        let hold = [(LEFT_SUPER, Down), (Key::Space, Down)];
+        assert_eq!(keyboard.events(&hold), [Event::Pressed]);
+        assert!(keyboard.matcher.deadline().is_none());
+        assert_eq!(keyboard.events(&[(Key::Space, Up)]), [Event::Released]);
+        let mut keyboard = holding("F9", "Space");
+        keyboard.down(Key::Space);
+        assert_eq!(
+            keyboard.down(Key::F(9)),
+            Action {
+                event: Some(Event::Pressed),
+                withheld: Withheld::Send,
+                ..SWALLOW
+            }
+        );
+        keyboard.up(Key::Space);
+        assert_eq!(keyboard.down(Key::Space), Action::default(), "F9 is held");
+    }
+
+    #[test]
+    fn the_hotkey_does_not_end_a_dictation_the_hold_key_started() {
+        let mut keyboard = holding("F9", "Space");
+        keyboard.down(Key::Space);
+        keyboard.matcher.fire();
+        assert_eq!(keyboard.down(Key::F(9)), SWALLOW);
+        assert_eq!(keyboard.up(Key::F(9)), SWALLOW);
+        assert_eq!(keyboard.events(&[(Key::Space, Up)]), [Event::Released]);
+    }
+
+    #[test]
+    fn shift_added_to_the_held_hold_key_discards() {
+        let mut keyboard = holding("Super+Space", "Space");
+        keyboard.down(Key::Space);
+        keyboard.matcher.fire();
+        assert_eq!(keyboard.down(LEFT_SHIFT), event(Event::Discard));
+        assert_eq!(keyboard.up(LEFT_SHIFT), Action::default());
+        assert_eq!(keyboard.events(&[(Key::Space, Up)]), [Event::Released]);
+    }
+
+    #[test]
+    fn a_lone_modifier_as_the_hold_key_passes_and_stays_good_for_shortcuts() {
+        let mut keyboard = holding("Super+Space", "RightAlt");
+        assert_eq!(keyboard.down(RIGHT_ALT), Action::default());
+        assert_eq!(keyboard.up(RIGHT_ALT), Action::default(), "a tap");
+        keyboard.down(RIGHT_ALT);
+        assert_eq!(keyboard.down(Key::Letter('A')), Action::default());
+        assert!(keyboard.matcher.deadline().is_none());
+        keyboard.up(Key::Letter('A'));
+        assert_eq!(keyboard.up(RIGHT_ALT), Action::default());
+        keyboard.down(RIGHT_ALT);
+        assert_eq!(keyboard.matcher.fire(), event(Event::Held));
+        let release = keyboard.up(RIGHT_ALT);
+        assert_eq!(
+            (release.event, release.mask),
+            (Some(Event::Released), Mask::Release)
+        );
+        keyboard.down(RIGHT_ALT);
+        keyboard.matcher.fire();
+        assert_eq!(keyboard.down(Key::Letter('A')), event(Event::Chord));
+        assert_eq!(keyboard.up(RIGHT_ALT), Action::default());
+    }
+
+    #[test]
+    fn the_hold_key_needs_no_hotkey() {
+        let mut keyboard = holding("", "Space");
+        keyboard.down(Key::Space);
+        assert_eq!(keyboard.matcher.fire(), event(Event::Held));
+        assert_eq!(keyboard.events(&[(Key::Space, Up)]), [Event::Released]);
     }
 }

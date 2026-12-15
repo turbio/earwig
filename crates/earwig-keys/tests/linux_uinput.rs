@@ -10,7 +10,7 @@ use std::sync::mpsc::{self, Receiver};
 use std::thread;
 use std::time::Duration;
 
-use earwig_keys::{Blocking, Event, Listener, Options, Recorded, Status};
+use earwig_keys::{Blocking, Event, Hold, Listener, Options, Recorded, Status};
 use rustix::fs::{Mode, OFlags};
 use rustix::ioctl::{Direction, Ioctl, IoctlOutput, Opcode, opcode};
 
@@ -168,7 +168,7 @@ fn nothing<T: std::fmt::Debug>(rx: &Receiver<T>) {
 /// Shift added to the held hotkey discards; the discard shortcut counts while dictating.
 fn discard(listener: &Listener, keyboard: &Keyboard, events: &Receiver<Event>) {
     let hotkey = "Super+Space".parse().ok();
-    listener.set_hotkey(hotkey, "Super+Shift+Space".parse().ok());
+    listener.set_hotkeys(hotkey, "Super+Shift+Space".parse().ok(), None);
     keyboard.press(&[KEY_LEFTMETA, KEY_SPACE, KEY_LEFTSHIFT]);
     assert_eq!(next(events), Some(Event::Pressed));
     assert_eq!(next(events), Some(Event::Discard));
@@ -185,12 +185,38 @@ fn discard(listener: &Listener, keyboard: &Keyboard, events: &Receiver<Event>) {
     nothing(events);
 }
 
+fn hold(listener: &Listener, keyboard: &Keyboard, events: &Receiver<Event>) {
+    let hold = Hold {
+        hotkey: "Space".parse().unwrap(),
+        after: Duration::from_millis(400),
+        discard: "Shift+Space".parse().ok(),
+    };
+    listener.set_hotkeys("Super+Space".parse().ok(), None, Some(hold));
+    keyboard.press(&[KEY_SPACE]);
+    keyboard.release(&[KEY_SPACE]);
+    keyboard.press(&[KEY_SPACE, KEY_C]);
+    thread::sleep(Duration::from_millis(500));
+    keyboard.release(&[KEY_SPACE, KEY_C]);
+    nothing(events);
+    keyboard.press(&[KEY_SPACE]);
+    nothing(events);
+    assert_eq!(next(events), Some(Event::Held));
+    keyboard.press(&[KEY_LEFTSHIFT]);
+    assert_eq!(next(events), Some(Event::Discard));
+    keyboard.release(&[KEY_SPACE, KEY_LEFTSHIFT]);
+    assert_eq!(next(events), Some(Event::Released));
+    keyboard.press(&[KEY_LEFTMETA, KEY_SPACE]);
+    assert_eq!(next(events), Some(Event::Pressed));
+    keyboard.release(&[KEY_LEFTMETA, KEY_SPACE]);
+    assert_eq!(next(events), Some(Event::Released));
+}
+
 #[test]
 #[ignore = "needs write access to /dev/uinput"]
 fn a_uinput_keyboard_drives_the_hotkey_and_the_recorder() {
     let keyd = std::env::var_os("EARWIG_KEYS_KEYD").is_some();
     let listener = Listener::new(Options::default());
-    listener.set_hotkey(Some("Super+Space".parse().unwrap()), None);
+    listener.set_hotkeys("Super+Space".parse().ok(), None, None);
     let (tx, events) = mpsc::channel();
     let runner = {
         let listener = listener.clone();
@@ -219,9 +245,10 @@ fn a_uinput_keyboard_drives_the_hotkey_and_the_recorder() {
         );
     }
     discard(&listener, &keyboard, &events);
+    hold(&listener, &keyboard, &events);
 
     // A modifier alone, held, and part of a shortcut.
-    listener.set_hotkey(Some("RightCtrl".parse().unwrap()), None);
+    listener.set_hotkeys("RightCtrl".parse().ok(), None, None);
     keyboard.press(&[KEY_RIGHTCTRL]);
     assert_eq!(next(&events), Some(Event::Pressed));
     keyboard.release(&[KEY_RIGHTCTRL]);
@@ -236,7 +263,7 @@ fn a_uinput_keyboard_drives_the_hotkey_and_the_recorder() {
     nothing(&events);
 
     // earwig's own paste keyboard is never read, and a held Ctrl holds up its chord.
-    listener.set_hotkey(Some("Shift+Insert".parse().unwrap()), None);
+    listener.set_hotkeys("Shift+Insert".parse().ok(), None, None);
     let paste = earwig_keys::PasteKeyboard::new().unwrap();
     thread::sleep(Duration::from_millis(500));
     paste.shift_insert().unwrap();
@@ -249,7 +276,7 @@ fn a_uinput_keyboard_drives_the_hotkey_and_the_recorder() {
     thread::sleep(Duration::from_millis(100));
     assert!(!earwig_keys::modifier_held());
     drop(paste);
-    listener.set_hotkey(Some("RightCtrl".parse().unwrap()), None);
+    listener.set_hotkeys("RightCtrl".parse().ok(), None, None);
 
     // Recording takes the keys instead of the hotkey.
     let (tx, recorded) = mpsc::channel();

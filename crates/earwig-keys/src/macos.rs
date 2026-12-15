@@ -5,17 +5,18 @@ use std::ffi::c_void;
 use std::io;
 use std::sync::{Mutex, PoisonError};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use crate::key::{Held, Key, Modifier, Side};
 use crate::listener::{Blocking, Shared, Status};
-use crate::matcher::{Action, Edge, Mask};
+use crate::matcher::{Action, Edge, Mask, Withheld};
 use crate::{Event, SYNTHETIC};
 
 type CGEventRef = *mut c_void;
 type CFMachPortRef = *mut c_void;
 type CFRunLoopRef = *mut c_void;
 type CFRunLoopSourceRef = *mut c_void;
+type CFRunLoopTimerRef = *mut c_void;
 type CFStringRef = *const c_void;
 type CGEventTapCallBack =
     unsafe extern "C" fn(*mut c_void, u32, CGEventRef, *mut c_void) -> CGEventRef;
@@ -40,6 +41,9 @@ const FIELD_KEYCODE: u32 = 9;
 /// `kCGEventSourceUserData`
 const FIELD_SOURCE_USER_DATA: u32 = 42;
 
+// as good as never, the timer gets moved whenever there's something to wait for
+const NEVER: f64 = 1e10;
+
 /// How often a tap that could not be made is tried again.
 const RETRY: Duration = Duration::from_secs(2);
 
@@ -56,7 +60,18 @@ unsafe extern "C" {
     fn CGEventTapEnable(tap: CFMachPortRef, enable: bool);
     fn CGEventGetFlags(event: CGEventRef) -> u64;
     fn CGEventGetIntegerValueField(event: CGEventRef, field: u32) -> i64;
+    fn CGEventCreateCopy(event: CGEventRef) -> CGEventRef;
+    fn CGEventTapPostEvent(proxy: *mut c_void, event: CGEventRef);
     safe fn CGPreflightPostEventAccess() -> bool;
+}
+
+#[repr(C)]
+struct CFRunLoopTimerContext {
+    version: isize,
+    info: *mut c_void,
+    retain: *const c_void,
+    release: *const c_void,
+    copy_description: *const c_void,
 }
 
 #[link(name = "CoreFoundation", kind = "framework")]
@@ -70,6 +85,19 @@ unsafe extern "C" {
     fn CFMachPortInvalidate(port: CFMachPortRef);
     fn CFRunLoopGetCurrent() -> CFRunLoopRef;
     fn CFRunLoopAddSource(rl: CFRunLoopRef, source: CFRunLoopSourceRef, mode: CFStringRef);
+    safe fn CFAbsoluteTimeGetCurrent() -> f64;
+    fn CFRunLoopTimerCreate(
+        allocator: *const c_void,
+        fire_date: f64,
+        interval: f64,
+        flags: usize,
+        order: isize,
+        callout: unsafe extern "C" fn(CFRunLoopTimerRef, *mut c_void),
+        context: *mut CFRunLoopTimerContext,
+    ) -> CFRunLoopTimerRef;
+    fn CFRunLoopAddTimer(rl: CFRunLoopRef, timer: CFRunLoopTimerRef, mode: CFStringRef);
+    fn CFRunLoopTimerSetNextFireDate(timer: CFRunLoopTimerRef, fire_date: f64);
+    fn CFRunLoopTimerInvalidate(timer: CFRunLoopTimerRef);
     fn CFRunLoopRun();
     fn CFRunLoopStop(rl: CFRunLoopRef);
     fn CFRelease(cf: *const c_void);
@@ -116,8 +144,41 @@ struct Context<'a> {
     shared: &'a Shared,
     events: &'a mut dyn FnMut(Event) -> bool,
     port: CFMachPortRef,
+    timer: CFRunLoopTimerRef,
+    kept: Option<Kept>,
     /// `events` wants no more.
     done: bool,
+}
+
+impl Context<'_> {
+    fn report(&mut self, event: Event) {
+        if !(self.events)(event) {
+            self.done = true;
+            // SAFETY: the tap and the timer both run on this thread's run loop.
+            unsafe { CFRunLoopStop(CFRunLoopGetCurrent()) };
+        }
+    }
+
+    fn arm(&self) {
+        if let Some(deadline) = self.shared.deadline() {
+            let left = deadline.saturating_duration_since(Instant::now());
+            let at = CFAbsoluteTimeGetCurrent() + left.as_secs_f64();
+            // SAFETY: `run` invalidates the timer only after its run loop ended.
+            unsafe { CFRunLoopTimerSetNextFireDate(self.timer, at) };
+        }
+    }
+}
+
+// our own copy of the hold key's press
+struct Kept(CGEventRef);
+
+impl Drop for Kept {
+    fn drop(&mut self) {
+        if !self.0.is_null() {
+            // SAFETY: made by CGEventCreateCopy, released once.
+            unsafe { CFRelease(self.0.cast_const()) };
+        }
+    }
 }
 
 pub(crate) fn run(shared: &Shared, events: &mut dyn FnMut(Event) -> bool) -> io::Result<()> {
@@ -137,6 +198,8 @@ pub(crate) fn run(shared: &Shared, events: &mut dyn FnMut(Event) -> bool) -> io:
             shared,
             events: &mut *events,
             port: std::ptr::null_mut(),
+            timer: std::ptr::null_mut(),
+            kept: None,
             done: false,
         };
         let interest = (1 << KEY_DOWN) | (1 << KEY_UP) | (1 << FLAGS_CHANGED);
@@ -167,6 +230,24 @@ pub(crate) fn run(shared: &Shared, events: &mut dyn FnMut(Event) -> bool) -> io:
             let source = CFMachPortCreateRunLoopSource(std::ptr::null(), port, 0);
             let run_loop = CFRunLoopGetCurrent();
             CFRunLoopAddSource(run_loop, source, kCFRunLoopCommonModes);
+            let mut timer_context = CFRunLoopTimerContext {
+                version: 0,
+                info: (&raw mut context).cast(),
+                retain: std::ptr::null(),
+                release: std::ptr::null(),
+                copy_description: std::ptr::null(),
+            };
+            let timer = CFRunLoopTimerCreate(
+                std::ptr::null(),
+                CFAbsoluteTimeGetCurrent() + NEVER,
+                NEVER,
+                0,
+                0,
+                expired,
+                &raw mut timer_context,
+            );
+            context.timer = timer;
+            CFRunLoopAddTimer(run_loop, timer, kCFRunLoopCommonModes);
             shared.waker.set(Some(RunLoop(run_loop)));
             // A change before the run loop was known.
             let now = shared.snapshot();
@@ -176,6 +257,8 @@ pub(crate) fn run(shared: &Shared, events: &mut dyn FnMut(Event) -> bool) -> io:
             CGEventTapEnable(port, true);
             CFRunLoopRun();
             shared.waker.set(None);
+            CFRunLoopTimerInvalidate(timer);
+            CFRelease(timer.cast_const());
             CFMachPortInvalidate(port);
             CFRelease(source.cast_const());
             CFRelease(port.cast_const());
@@ -186,8 +269,20 @@ pub(crate) fn run(shared: &Shared, events: &mut dyn FnMut(Event) -> bool) -> io:
     }
 }
 
+unsafe extern "C" fn expired(_timer: CFRunLoopTimerRef, context: *mut c_void) {
+    // SAFETY: the `Context` given to CFRunLoopTimerCreate, alive while the timer is.
+    let context = unsafe { &mut *context.cast::<Context<'_>>() };
+    if let Some(action) = context.shared.expire() {
+        context.kept = None;
+        if let Some(event) = action.event {
+            context.report(event);
+        }
+    }
+    context.arm();
+}
+
 unsafe extern "C" fn callback(
-    _proxy: *mut c_void,
+    proxy: *mut c_void,
     kind: u32,
     event: CGEventRef,
     context: *mut c_void,
@@ -219,12 +314,23 @@ unsafe extern "C" fn callback(
     };
     let held = held(flags).besides(key);
     let action = context.shared.edge(key, edge, held);
-    if let Some(hotkey_event) = action.event
-        && !(context.events)(hotkey_event)
-    {
-        context.done = true;
-        // SAFETY: this callback runs on the tap's run loop.
-        unsafe { CFRunLoopStop(CFRunLoopGetCurrent()) };
+    match action.withheld {
+        Withheld::No => {}
+        // SAFETY: a live event.
+        Withheld::Keep => context.kept = Some(Kept(unsafe { CGEventCreateCopy(event) })),
+        Withheld::Send => {
+            if let Some(kept) = context.kept.take().filter(|kept| !kept.0.is_null()) {
+                // goes in ahead of the event we return, and past our own tap
+                // SAFETY: this callback's proxy and an event of our own.
+                unsafe { CGEventTapPostEvent(proxy, kept.0) };
+            }
+        }
+    }
+    if edge == Edge::Down {
+        context.arm();
+    }
+    if let Some(event) = action.event {
+        context.report(event);
     }
     if should_swallow(action) {
         std::ptr::null_mut()
@@ -385,7 +491,7 @@ mod tests {
     /// Shift variant to discard.
     fn events(hotkey: &str, taps: &[(u32, u16, u64)]) -> Vec<Event> {
         let hotkey = hotkey.parse::<Hotkey>().unwrap();
-        let mut matcher = Matcher::new(hotkey.clone(), Some(hotkey.with_shift()));
+        let mut matcher = Matcher::new(Some(hotkey.clone()), Some(hotkey.with_shift()), None);
         taps.iter()
             .filter_map(|&(kind, code, flags)| {
                 let (key, edge) = edge(kind, code, flags, false)?;
@@ -477,10 +583,7 @@ mod tests {
         };
 
         // Lone Cmd hotkey with a non-modifier discard makes the tap active: Cmd's release passes.
-        let mut matcher = Matcher::new(
-            "RightCmd".parse().unwrap(),
-            Some("Option+Space".parse().unwrap()),
-        );
+        let mut matcher = Matcher::new("RightCmd".parse().ok(), "Option+Space".parse().ok(), None);
         let pressed = run(&mut matcher, down, false);
         assert_eq!(pressed.event, Some(Event::Pressed));
         assert!(!should_swallow(pressed));
@@ -498,10 +601,7 @@ mod tests {
         )));
 
         // Reverse: non-modifier hotkey with a lone-modifier discard also passes the release.
-        let mut matcher = Matcher::new(
-            "Option+Space".parse().unwrap(),
-            Some("RightCmd".parse().unwrap()),
-        );
+        let mut matcher = Matcher::new("Option+Space".parse().ok(), "RightCmd".parse().ok(), None);
         assert_eq!(run(&mut matcher, down, true).event, Some(Event::Discard));
         let release = run(&mut matcher, up, false);
         assert_eq!(release.mask, Mask::Release);

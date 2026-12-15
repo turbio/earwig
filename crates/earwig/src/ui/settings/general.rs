@@ -7,7 +7,7 @@ use std::sync::PoisonError;
 #[cfg(target_os = "linux")]
 use earwig_core::config::InsertSetting;
 use earwig_core::config::{
-    ActivationMode, Config, OverlayAnimation, OverlayPosition, ThemeSetting,
+    ActivationMode, Config, HotkeyConfig, OverlayAnimation, OverlayPosition, ThemeSetting,
 };
 #[cfg(target_os = "linux")]
 use earwig_core::events::KeyboardState;
@@ -104,7 +104,8 @@ pub fn page(
 
 fn hotkey(settings: &Config, shortcut: &Entity<ShortcutField>, cx: &App) -> SettingGroup {
     let status = earwig_core::hotkey::status();
-    let label = (status.source == "keyboard").then(|| shortcut::label(&settings.hotkey.key));
+    let label = (status.source == "keyboard" && !status.key.is_empty())
+        .then(|| shortcut::label(&settings.hotkey.key));
     let mode = item(
         cx,
         "hotkey.mode",
@@ -120,18 +121,40 @@ fn hotkey(settings: &Config, shortcut: &Entity<ShortcutField>, cx: &App) -> Sett
             |c, v| c.hotkey.mode = v,
         ),
     );
+    let hold_time = (!settings.hotkey.hold_key.trim().is_empty()).then(|| hold_time(cx));
     let rows = [
         shortcut::item(shortcut, Target::Dictate, &settings.hotkey, cx),
+        shortcut::item(shortcut, Target::Hold, &settings.hotkey, cx),
+    ]
+    .into_iter()
+    .chain(hold_time)
+    .chain([
         shortcut::item(shortcut, Target::Discard, &settings.hotkey, cx),
         mode,
-    ]
-    .into_iter();
+    ]);
     #[cfg(target_os = "linux")]
     let rows = rows.chain(linux_rows(&status, shortcut, cx));
     section(
         "Hotkey",
         None,
         rows.map(|row| row.keywords(HOTKEY_KEYWORDS)),
+    )
+}
+
+#[allow(clippy::cast_precision_loss)]
+fn hold_time(cx: &App) -> SettingItem {
+    item(
+        cx,
+        "hotkey.hold_key_ms",
+        "Hold time",
+        "Milliseconds the key is down before earwig listens.",
+        number(
+            HotkeyConfig::MIN_HOLD_KEY_MS as f64,
+            HotkeyConfig::MAX_HOLD_KEY_MS as f64,
+            50.,
+            |c| c.hotkey.hold_key_ms,
+            |c, v| c.hotkey.hold_key_ms = v,
+        ),
     )
 }
 

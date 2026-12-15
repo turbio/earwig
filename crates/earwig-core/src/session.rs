@@ -10,6 +10,7 @@ use crate::config::ActivationMode;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Input {
     Press,
+    Hold,
     Release,
     Toggle,
     Cancel,
@@ -49,6 +50,8 @@ pub struct Session {
     phase: Phase,
     /// A press was accepted and its release has not arrived yet.
     key_down: bool,
+    // it's the hold key that's down: never latches
+    holding: bool,
 }
 
 impl Session {
@@ -58,6 +61,7 @@ impl Session {
             hold_threshold: Duration::from_millis(hold_threshold_ms),
             phase: Phase::Idle,
             key_down: false,
+            holding: false,
         }
     }
 
@@ -73,7 +77,8 @@ impl Session {
 
     pub fn handle(&mut self, input: Input, now: Instant) -> Option<Action> {
         match input {
-            Input::Press => self.press(now),
+            Input::Press => self.press(now, false),
+            Input::Hold => self.press(now, true),
             Input::Release => self.release(now),
             Input::Toggle => self.toggle(now),
             Input::Cancel => self.cancel(),
@@ -94,14 +99,15 @@ impl Session {
         self.phase = Phase::Idle;
     }
 
-    fn press(&mut self, now: Instant) -> Option<Action> {
+    fn press(&mut self, now: Instant, holding: bool) -> Option<Action> {
         if self.key_down {
             return None;
         }
         self.key_down = true;
+        self.holding = holding;
         match self.phase {
             Phase::Idle => {
-                let latched = self.mode == ActivationMode::Toggle;
+                let latched = self.mode == ActivationMode::Toggle && !holding;
                 self.phase = Phase::Recording {
                     latched,
                     since: now,
@@ -128,7 +134,7 @@ impl Session {
             return None;
         };
         let tap = now.saturating_duration_since(since) < self.hold_threshold;
-        if tap && self.mode == ActivationMode::HoldOrToggle {
+        if tap && !self.holding && self.mode == ActivationMode::HoldOrToggle {
             self.phase = Phase::Recording {
                 latched: true,
                 since,
@@ -261,6 +267,25 @@ mod tests {
         assert_eq!(s.handle(Input::Release, t.at(2_000)), None);
         assert_eq!(s.handle(Input::Press, t.at(4_000)), Some(Action::Finish));
         assert_eq!(s.handle(Input::Release, t.at(4_050)), None);
+    }
+
+    #[test]
+    fn the_hold_key_dictates_until_its_release_in_every_mode() {
+        for mode in [
+            ActivationMode::HoldOrToggle,
+            ActivationMode::Hold,
+            ActivationMode::Toggle,
+        ] {
+            let (mut s, t) = session(mode);
+            assert_eq!(
+                s.handle(Input::Hold, t.at(0)),
+                Some(Action::Start { latched: false }),
+                "{mode:?}"
+            );
+            // the wait was already over when it started, so this is no tap
+            assert_eq!(s.handle(Input::Release, t.at(10)), Some(Action::Finish));
+            s.finished();
+        }
     }
 
     #[test]

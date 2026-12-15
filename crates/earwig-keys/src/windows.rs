@@ -5,6 +5,7 @@ use std::cell::Cell;
 use std::ffi::c_void;
 use std::io;
 use std::sync::atomic::{AtomicU32, Ordering};
+use std::time::Instant;
 
 use windows_sys::Win32::Foundation::{LPARAM, LRESULT, WPARAM};
 use windows_sys::Win32::System::Threading::GetCurrentThreadId;
@@ -13,14 +14,14 @@ use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
     KEYEVENTF_KEYUP, MAPVK_VK_TO_VSC, MapVirtualKeyW, SendInput,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    CallNextHookEx, DispatchMessageW, GetMessageW, HC_ACTION, KBDLLHOOKSTRUCT, LLKHF_EXTENDED, MSG,
-    PostThreadMessageW, SetWindowsHookExW, UnhookWindowsHookEx, WH_KEYBOARD_LL, WM_APP, WM_KEYDOWN,
-    WM_SYSKEYDOWN,
+    CallNextHookEx, DispatchMessageW, GetMessageW, HC_ACTION, KBDLLHOOKSTRUCT, KillTimer,
+    LLKHF_EXTENDED, MSG, PostThreadMessageW, SetTimer, SetWindowsHookExW, UnhookWindowsHookEx,
+    WH_KEYBOARD_LL, WM_APP, WM_KEYDOWN, WM_SYSKEYDOWN,
 };
 
 use crate::key::{Held, Key, Modifier, Side};
 use crate::listener::{Blocking, Shared, Snapshot, Status};
-use crate::matcher::{Edge, Mask};
+use crate::matcher::{Edge, Mask, Withheld};
 use crate::{Event, SYNTHETIC};
 
 /// An unassigned virtual key, tapped before Alt or Win goes up so the menu bar or Start stays shut.
@@ -50,7 +51,32 @@ struct Context<'a> {
     events: &'a mut dyn FnMut(Event) -> bool,
     /// Virtual keys down, to tell auto-repeat from a press.
     down: [u64; 4],
+    kept: Option<Stroke>,
+    timer: usize,
     done: bool,
+}
+
+#[derive(Clone, Copy)]
+struct Stroke {
+    vk: u16,
+    scan: u16,
+    extended: bool,
+    up: bool,
+}
+
+impl Stroke {
+    fn new(vk: u16, up: bool) -> Self {
+        Self {
+            vk,
+            // Apps that read scan codes ignore keys without one.
+            // SAFETY: no preconditions.
+            scan: u16::try_from(unsafe { MapVirtualKeyW(u32::from(vk), MAPVK_VK_TO_VSC) })
+                .unwrap_or(0),
+            // VK_RCONTROL, VK_RMENU, VK_LWIN, VK_RWIN
+            extended: matches!(vk, 0xa3 | 0xa5 | 0x5b | 0x5c),
+            up,
+        }
+    }
 }
 
 thread_local! {
@@ -63,6 +89,8 @@ pub(crate) fn run(shared: &Shared, events: &mut dyn FnMut(Event) -> bool) -> io:
         shared,
         events,
         down: [0; 4],
+        kept: None,
+        timer: 0,
         done: false,
     };
     CONTEXT.set((&raw mut context).cast());
@@ -90,6 +118,7 @@ pub(crate) fn run(shared: &Shared, events: &mut dyn FnMut(Event) -> bool) -> io:
                 }
                 DispatchMessageW(&raw const msg);
             }
+            context.expire();
         }
         // SAFETY: the hook installed above.
         unsafe { UnhookWindowsHookEx(hook) };
@@ -118,8 +147,13 @@ unsafe extern "system" fn hook(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRE
     {
         // SAFETY: set by `run`, on this thread, for as long as the hook is in.
         let context = unsafe { &mut *context.cast::<Context<'_>>() };
-        let down = matches!(u32::try_from(wparam), Ok(WM_KEYDOWN | WM_SYSKEYDOWN));
-        if context.key(vk, event.flags & LLKHF_EXTENDED != 0, down) {
+        let stroke = Stroke {
+            vk,
+            scan: u16::try_from(event.scanCode).unwrap_or(0),
+            extended: event.flags & LLKHF_EXTENDED != 0,
+            up: !matches!(u32::try_from(wparam), Ok(WM_KEYDOWN | WM_SYSKEYDOWN)),
+        };
+        if context.key(stroke) {
             return 1;
         }
     }
@@ -129,7 +163,11 @@ unsafe extern "system" fn hook(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRE
 
 impl Context<'_> {
     /// One key edge; whether to swallow it.
-    fn key(&mut self, vk: u16, extended: bool, down: bool) -> bool {
+    fn key(&mut self, stroke: Stroke) -> bool {
+        let Stroke {
+            vk, extended, up, ..
+        } = stroke;
+        let down = !up;
         let slot = usize::from(vk / 64) % 4;
         let bit = 1u64 << (vk % 64);
         let edge = match (down, self.down[slot] & bit != 0) {
@@ -145,19 +183,77 @@ impl Context<'_> {
         let key = key(vk, extended);
         let held = held().besides(key);
         let action = self.shared.edge(key, edge, held);
-        if let Some(event) = action.event
-            && !(self.events)(event)
-        {
+        if edge == Edge::Down {
+            self.arm();
+        }
+        let mut swallow = action.swallow;
+        match action.withheld {
+            Withheld::No => {}
+            Withheld::Keep => self.kept = Some(stroke),
+            Withheld::Send => {
+                if let Some(kept) = self.kept.take() {
+                    // sent keys land behind the one we're looking at, so that
+                    // one's gotta go around again too
+                    if swallow {
+                        send(&[kept]);
+                    } else {
+                        send(&[kept, stroke]);
+                        swallow = true;
+                    }
+                }
+            }
+        }
+        if let Some(event) = action.event {
+            self.report(event);
+        }
+        match action.mask {
+            Mask::None => {}
+            Mask::After => send(&[Stroke::new(MASK, false), Stroke::new(MASK, true)]),
+            Mask::Release => send(&[
+                Stroke::new(MASK, false),
+                Stroke::new(MASK, true),
+                Stroke::new(vk, true),
+            ]),
+        }
+        swallow
+    }
+
+    fn report(&mut self, event: Event) {
+        if !(self.events)(event) {
             self.done = true;
             // SAFETY: posting to this (the hook's) thread to end its loop.
             unsafe { PostThreadMessageW(GetCurrentThreadId(), WM_APP, 0, 0) };
         }
-        match action.mask {
-            Mask::None => {}
-            Mask::After => send(&[(MASK, false), (MASK, true)]),
-            Mask::Release => send(&[(MASK, false), (MASK, true), (vk, true)]),
+    }
+
+    fn arm(&mut self) {
+        let Some(deadline) = self.shared.deadline() else {
+            return;
+        };
+        let left = deadline.saturating_duration_since(Instant::now());
+        let ms = u32::try_from(left.as_millis()).unwrap_or(u32::MAX) + 1;
+        // SAFETY: a timer of this thread's, without a window or callback.
+        self.timer = unsafe { SetTimer(std::ptr::null_mut(), self.timer, ms, None) };
+    }
+
+    fn expire(&mut self) {
+        if let Some(action) = self.shared.expire() {
+            self.kept = None;
+            if action.mask == Mask::After {
+                send(&[Stroke::new(MASK, false), Stroke::new(MASK, true)]);
+            }
+            if let Some(event) = action.event {
+                self.report(event);
+            }
         }
-        action.swallow
+        if self.shared.deadline().is_some() {
+            // windows timers can be a lil early
+            self.arm();
+        } else if self.timer != 0 {
+            // SAFETY: the timer set by `arm`.
+            unsafe { KillTimer(std::ptr::null_mut(), self.timer) };
+            self.timer = 0;
+        }
     }
 }
 
@@ -171,26 +267,20 @@ fn held() -> Held {
 }
 
 /// Send key edges marked as this program's own.
-fn send(keys: &[(u16, bool)]) {
-    let inputs: Vec<INPUT> = keys
+fn send(strokes: &[Stroke]) {
+    let inputs: Vec<INPUT> = strokes
         .iter()
-        .map(|&(vk, up)| {
-            let mut flags = if up { KEYEVENTF_KEYUP } else { 0 };
-            // VK_RCONTROL, VK_RMENU, VK_LWIN, VK_RWIN
-            if matches!(vk, 0xa3 | 0xa5 | 0x5b | 0x5c) {
+        .map(|stroke| {
+            let mut flags = if stroke.up { KEYEVENTF_KEYUP } else { 0 };
+            if stroke.extended {
                 flags |= KEYEVENTF_EXTENDEDKEY;
             }
             INPUT {
                 r#type: INPUT_KEYBOARD,
                 Anonymous: INPUT_0 {
                     ki: KEYBDINPUT {
-                        wVk: vk,
-                        // Apps that read scan codes ignore keys without one.
-                        // SAFETY: no preconditions.
-                        wScan: u16::try_from(unsafe {
-                            MapVirtualKeyW(u32::from(vk), MAPVK_VK_TO_VSC)
-                        })
-                        .unwrap_or(0),
+                        wVk: stroke.vk,
+                        wScan: stroke.scan,
                         dwFlags: flags,
                         time: 0,
                         dwExtraInfo: SYNTHETIC,

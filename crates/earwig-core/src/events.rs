@@ -10,6 +10,8 @@ use crate::permissions::PermissionStatus;
 #[serde(tag = "cmd", rename_all = "kebab-case")]
 pub enum Command {
     Press,
+    // a press that only lasts till its release, whatever the mode
+    Hold,
     Release,
     /// Start if idle, otherwise stop and insert. For press-only bindings.
     Toggle,
@@ -219,6 +221,9 @@ pub struct HotkeyStatus {
     /// writes it; empty for none.
     #[serde(default)]
     pub discard: String,
+    // as `[hotkey] hold_key` writes it, empty for none
+    #[serde(default)]
+    pub hold_key: String,
     pub keyboard: KeyboardState,
     /// Other apps do not get the key.
     pub blocking: bool,

@@ -3,8 +3,8 @@
 # into foot and Mousepad, pasted with Shift+Insert from sway's virtual keyboard. First a
 # replacement typed into the settings window, its Heard field clicked at the edge; then the discard
 # shortcut, Super+Shift+Space: it reaches sway while nothing is dictated, and throws a dictation
-# away when Shift joins the held hotkey or after a tap. Software rendering via pixman, as in
-# nixpkgs' sway test.
+# away when Shift joins the held hotkey or after a tap; then Space as the hold key, tapped, typed
+# over and held. Software rendering via pixman, as in nixpkgs' sway test.
 { self }:
 let
   common = import ./common.nix { inherit self; };
@@ -131,7 +131,48 @@ in
         assert not [e for e in seen if e["event"] in ("inserted", "insert-failed")], seen
         assert machine.succeed("cat /tmp/out") == "", "foot got keys or text"
 
+    with machine.nested("EARWIG: Space as the hold key is still typed when tapped"):
+        machine.succeed(r"printf '\n[hotkey]\nhold_key = \"Space\"\n' >> /home/alice/.config/earwig/config.toml")
+        machine.succeed("systemctl --user -M alice@ restart earwig.service")
+        wait_status(
+            lambda s: s["hotkey"]["hold_key"] == "Space" and s["hotkey"]["blocking"] and s["model"]["state"] == "ready",
+            "the hold key watched",
+            timeout=300,
+        )
 
+        def typed(text: str) -> None:
+            retry(lambda _last_try: machine.succeed("cat /tmp/out") == text, timeout=td(seconds=30))
+
+        machine.send_chars("a b  c")
+        typed("a b  c")
+        # each key goes down before the last one is up, like real typing
+        for name, down in [("d", True), ("spc", True), ("d", False), ("e", True), ("spc", False), ("e", False)]:
+            key(name, down)
+        typed("a b  cd e")
+        assert status()["state"]["state"] == "idle", "typing started a dictation"
+        machine.succeed("truncate --no-create -s 0 /tmp/out")
+
+    with machine.nested("EARWIG: held, it dictates until it is let go and only the text arrives"):
+        events = watch_events()
+        key("spc", True)
+        wait_status(lambda s: s["state"]["state"] == "recording", "recording", timeout=30)
+        play_clip()
+        wait_live_text("overlay_hold_key")
+        assert not status()["state"]["latched"], status()["state"]
+        key("spc", False)
+        check_received("/tmp/out", wait_insertion(events))
+
+    with machine.nested("EARWIG: Shift added to the held hold key throws the dictation away"):
+        machine.succeed("truncate --no-create -s 0 /tmp/out")
+        cancel_mid_clip(lambda: key("spc", True), lambda: key("shift", True))
+        for name in ("shift", "spc"):
+            key(name, False)
+        machine.sleep(1)
+        assert status()["state"]["state"] == "idle", "letting go started a dictation"
+        assert machine.succeed("cat /tmp/out") == "", "foot got keys or text"
+
+
+    # the hold key stays on for this one, Super+Space has to work beside it
     ${common.dictation}
 
     # The text came alone: neither tap reached foot (a Space) or sway (Mod4+space would have

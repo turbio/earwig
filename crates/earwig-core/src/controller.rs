@@ -770,6 +770,7 @@ impl Controller {
     fn command(&mut self, cmd: Command) {
         match cmd {
             Command::Press => self.input(Input::Press),
+            Command::Hold => self.input(Input::Hold),
             Command::Release => self.input(Input::Release),
             Command::Toggle => self.input(Input::Toggle),
             Command::Cancel => self.input(Input::Cancel),

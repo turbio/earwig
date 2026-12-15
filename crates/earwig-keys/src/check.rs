@@ -52,6 +52,26 @@ impl Hotkey {
         Check::Fine
     }
 
+    // taps still get through so p much anything goes
+    pub fn check_hold(&self) -> Check {
+        self.check_hold_on(Os::CURRENT)
+    }
+
+    pub(crate) fn check_hold_on(&self, os: Os) -> Check {
+        let label = self.label_on(os);
+        if let Some(problem) = missing_key(self, os) {
+            return Check::Reject(problem);
+        }
+        // a mac says it went on or off, never that it's down
+        if os == Os::Mac && self.trigger() == Key::CapsLock {
+            return Check::Reject("macOS does not say how long Caps Lock is held.".into());
+        }
+        if !self.is_modifier_only() && typing(self, os, &label).is_some() {
+            return Check::Warn(format!("Held down, {label} no longer repeats."));
+        }
+        Check::Fine
+    }
+
     /// Exactly these modifiers, on either side, and this key.
     fn is(&self, modifiers: &[Modifier], key: Key) -> bool {
         self.trigger() == key
@@ -335,6 +355,22 @@ mod tests {
         );
         assert_eq!(check("F9", Os::Linux, ""), Check::Fine);
         assert_eq!(check("Ctrl+Alt+D", Os::Linux, ""), Check::Fine);
+    }
+
+    #[test]
+    fn keys_that_type_can_be_held() {
+        let check = |text: &str, os| text.parse::<Hotkey>().unwrap().check_hold_on(os);
+        for os in [Os::Linux, Os::Mac, Os::Windows] {
+            assert_eq!(
+                check("Space", os),
+                Check::Warn("Held down, Space no longer repeats.".into())
+            );
+            assert_eq!(check("F9", os), Check::Fine);
+            assert_eq!(check("LeftShift", os), Check::Fine);
+        }
+        assert_eq!(check("CapsLock", Os::Linux), Check::Fine);
+        assert!(matches!(check("CapsLock", Os::Mac), Check::Reject(_)));
+        assert!(matches!(check("F24", Os::Mac), Check::Reject(_)));
     }
 
     #[test]

@@ -5,6 +5,7 @@
 //! On Linux it also makes earwig's paste keyboard (uinput), which its own listener never reads.
 
 mod check;
+mod hold;
 mod hotkey;
 mod key;
 mod listener;
@@ -26,6 +27,7 @@ use macos as backend;
 use windows as backend;
 
 pub use check::Check;
+pub use hold::Hold;
 pub use hotkey::{Hotkey, ParseError};
 pub use key::{Key, Modifier, Side};
 #[cfg(target_os = "linux")]
@@ -37,6 +39,8 @@ pub use recorder::Recorded;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Event {
     Pressed,
+    // the hold key was down long enough, Released comes when it's let go
+    Held,
     Released,
     /// Modifiers alone turned out to be part of a shortcut: take the press back (no release).
     Chord,

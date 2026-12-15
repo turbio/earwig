@@ -3,9 +3,11 @@
 use std::fmt;
 use std::io;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::time::Instant;
 
 use crate::Event;
 use crate::backend;
+use crate::hold::Hold;
 use crate::hotkey::Hotkey;
 use crate::key::{Held, Key};
 use crate::matcher::{Action, Edge, Mask, Matcher};
@@ -78,7 +80,7 @@ pub(crate) struct Shared {
 }
 
 struct State {
-    matcher: Option<Matcher>,
+    matcher: Matcher,
     /// A dictation is in progress, so the discard shortcut counts.
     dictating: bool,
     options: Options,
@@ -99,7 +101,7 @@ struct Recording {
 /// What a backend needs to know about the configuration.
 #[derive(Clone, Debug)]
 pub(crate) struct Snapshot {
-    hotkeys: [Option<Hotkey>; 2],
+    hotkeys: [Option<Hotkey>; 3],
     /// Only Linux can fail to keep the hotkey from apps, or choose not to.
     #[cfg(target_os = "linux")]
     pub options: Options,
@@ -107,7 +109,7 @@ pub(crate) struct Snapshot {
 }
 
 impl Snapshot {
-    /// The hotkey, then the discard shortcut.
+    /// The hotkey, the discard shortcut, then the hold key.
     pub(crate) fn hotkeys(&self) -> impl Iterator<Item = &Hotkey> {
         self.hotkeys.iter().flatten()
     }
@@ -118,7 +120,7 @@ impl Listener {
         Self {
             shared: Arc::new(Shared {
                 state: Mutex::new(State {
-                    matcher: None,
+                    matcher: Matcher::new(None, None, None),
                     dictating: false,
                     options,
                     recording: None,
@@ -132,11 +134,11 @@ impl Listener {
         }
     }
 
-    /// `None` watches for nothing (a recording still works); `discard` goes with a hotkey.
-    pub fn set_hotkey(&self, hotkey: Option<Hotkey>, discard: Option<Hotkey>) {
-        let matcher = hotkey.map(|hotkey| Matcher::new(hotkey, discard));
+    /// Without a hotkey and a hold key it watches for nothing (a recording still works).
+    pub fn set_hotkeys(&self, hotkey: Option<Hotkey>, discard: Option<Hotkey>, hold: Option<Hold>) {
+        let matcher = Matcher::new(hotkey, discard, hold);
         let mut state = self.shared.lock();
-        if state.matcher.as_ref().map(Matcher::hotkeys) == matcher.as_ref().map(Matcher::hotkeys) {
+        if state.matcher.hotkeys() == matcher.hotkeys() {
             return;
         }
         state.matcher = matcher;
@@ -167,6 +169,7 @@ impl Listener {
     /// [`Recorded::Cancelled`] or [`Self::stop_recording`]; keys still reach apps.
     pub fn record(&self, sink: impl FnMut(Recorded) + Send + 'static) {
         let mut state = self.shared.lock();
+        state.matcher.forget_pending();
         state.generation += 1;
         state.recording = Some(Recording {
             recorder: Recorder::default(),
@@ -206,9 +209,13 @@ impl Shared {
 
     pub(crate) fn snapshot(&self) -> Snapshot {
         let state = self.lock();
-        let (hotkey, discard) = state.matcher.as_ref().map(Matcher::hotkeys).unzip();
+        let (hotkey, discard, hold) = state.matcher.hotkeys();
         Snapshot {
-            hotkeys: [hotkey.cloned(), discard.flatten().cloned()],
+            hotkeys: [
+                hotkey.cloned(),
+                discard.cloned(),
+                hold.map(|hold| hold.hotkey.clone()),
+            ],
             #[cfg(target_os = "linux")]
             options: state.options,
             stop: state.stop,
@@ -221,6 +228,17 @@ impl Shared {
             log::info!("hotkey: {status}");
             state.status = status;
         }
+    }
+
+    // backends own the clock: call expire once this has passed
+    pub(crate) fn deadline(&self) -> Option<Instant> {
+        self.lock().matcher.deadline()
+    }
+
+    pub(crate) fn expire(&self) -> Option<Action> {
+        let mut state = self.lock();
+        let due = state.matcher.deadline()? <= Instant::now();
+        due.then(|| state.matcher.fire())
     }
 
     /// What to do with one key edge; a recording takes it instead of the hotkey.
@@ -238,11 +256,7 @@ impl Shared {
         }
         let dictating = state.dictating;
         let Some(recording) = &mut state.recording else {
-            return state
-                .matcher
-                .as_mut()
-                .map(|matcher| matcher.edge(key, edge, held, dictating))
-                .unwrap_or_default();
+            return state.matcher.edge(key, edge, held, dictating);
         };
         let Some(step) = recording.recorder.edge(key, edge, held) else {
             return Action::default();
@@ -288,7 +302,7 @@ mod tests {
     #[test]
     fn a_recording_takes_the_keys_from_the_hotkey_until_it_is_done() {
         let listener = Listener::new(Options::default());
-        listener.set_hotkey(Some("Super+Space".parse().unwrap()), None);
+        listener.set_hotkeys("Super+Space".parse().ok(), None, None);
         let (tx, rx) = mpsc::channel();
         listener.record(move |step| tx.send(step).unwrap());
         let shared = &listener.shared;

@@ -1,4 +1,4 @@
-//! The Shortcut and Discard rows (record a key, or reset to the default) and, on Linux,
+//! The Shortcut, Hold shortcut and Discard rows (record a key, or reset to the default) and, on Linux,
 //! keyboard access.
 
 use earwig_core::config::{Config, HotkeyConfig};
@@ -11,7 +11,7 @@ use gpui_kit::component::setting::SettingItem;
 use gpui_kit::component::{ActiveTheme as _, Disableable as _, Sizable as _, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
-    AnyElement, App, Axis, Context, Entity, Hsla, IntoElement as _, ParentElement as _,
+    AnyElement, App, Axis, Context, Div, Entity, Hsla, IntoElement as _, ParentElement as _,
     SharedString, Styled as _, div, px,
 };
 
@@ -22,6 +22,7 @@ use crate::ui::{UiState, config, edit_config};
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Target {
     Dictate,
+    Hold,
     Discard,
 }
 
@@ -109,6 +110,12 @@ impl ShortcutField {
                 let key = hotkey.to_string();
                 let check = match target {
                     Target::Dictate => hotkey.check(&hotkey::desktop()),
+                    Target::Hold => {
+                        let mut settings = config(UiState::handle(cx)).hotkey;
+                        settings.hold_key.clone_from(&key);
+                        hotkey::hold_key(&settings)
+                            .map_or_else(|e| Check::Reject(e.to_string()), |_| hotkey.check_hold())
+                    }
                     Target::Discard => {
                         let mut settings = config(UiState::handle(cx)).hotkey;
                         settings.discard = Some(key.clone());
@@ -180,6 +187,7 @@ fn set(config: &mut Config, target: Target, key: Option<String>) {
         Target::Dictate => {
             config.hotkey.key = key.unwrap_or_else(|| HotkeyConfig::DEFAULT_KEY.into());
         }
+        Target::Hold => config.hotkey.hold_key = key.unwrap_or_default(),
         Target::Discard => config.hotkey.discard = key,
     }
 }
@@ -241,6 +249,14 @@ fn parts(
             label(HotkeyConfig::DEFAULT_KEY),
             !is_default(&settings.key),
         ),
+        Target::Hold => (
+            "Hold shortcut",
+            "hotkey.hold_key",
+            label(&settings.hold_key),
+            label(""),
+            // clearing it is the same thing
+            false,
+        ),
         Target::Discard => {
             let unset = HotkeyConfig {
                 discard: None,
@@ -287,7 +303,13 @@ pub(super) fn item(
     let (title, config_key, label, default, changed) = parts(target, settings, &discard);
     let locked = is_locked(cx, config_key);
     let resettable = !locked && changed;
-    let clearable = !locked && target == Target::Discard && !matches!(discard, Ok(None));
+    let hold = hotkey::hold_key(settings).map_err(|e| e.to_string());
+    let clearable = !locked
+        && match target {
+            Target::Dictate => false,
+            Target::Hold => !matches!(hold, Ok(None)),
+            Target::Discard => !matches!(discard, Ok(None)),
+        };
     let reset_tip = SharedString::from(format!("Reset to {default}"));
     let key = settings.key.clone();
     let field = field.clone();
@@ -297,10 +319,12 @@ pub(super) fn item(
         let recording = state.recording == Some(target);
         let line = if recording {
             Some(("Press the keys you want.".to_owned(), Tone::Muted))
-        } else if target == Target::Dictate {
-            line(&status, &key, &label)
         } else {
-            Some(discard_line(&discard, &label))
+            match target {
+                Target::Dictate => line(&status, &key, &label),
+                Target::Hold => Some(hold_line(&status, &hold, &label)),
+                Target::Discard => Some(discard_line(&discard, &label)),
+            }
         };
         // A locked row with nothing else to say says it's locked.
         let line = line
@@ -347,27 +371,11 @@ pub(super) fn item(
                 Some(String::new()),
             )
         });
-        let keycap = div()
-            .px_2()
-            .py_0p5()
-            .min_w(px(96.))
-            .rounded(cx.theme().radius)
-            .border_1()
-            .border_color(if recording {
-                cx.theme().primary
-            } else {
-                cx.theme().border
-            })
-            .text_sm()
-            .when(recording, |this| {
-                this.text_color(cx.theme().muted_foreground)
-            })
-            .child(shown);
         let control = h_flex()
             .gap_2()
             .items_center()
             .flex_shrink_0()
-            .child(keycap)
+            .child(keycap(shown, recording, cx))
             .children(reset)
             .children(clear)
             .child(button);
@@ -381,6 +389,25 @@ pub(super) fn item(
         )
     })
     .disabled(locked)
+}
+
+fn keycap(shown: SharedString, recording: bool, cx: &App) -> Div {
+    div()
+        .px_2()
+        .py_0p5()
+        .min_w(px(96.))
+        .rounded(cx.theme().radius)
+        .border_1()
+        .border_color(if recording {
+            cx.theme().primary
+        } else {
+            cx.theme().border
+        })
+        .text_sm()
+        .when(recording, |this| {
+            this.text_color(cx.theme().muted_foreground)
+        })
+        .child(shown)
 }
 
 fn line(status: &HotkeyStatus, configured: &str, label: &str) -> Option<(String, Tone)> {
@@ -404,6 +431,36 @@ fn line(status: &HotkeyStatus, configured: &str, label: &str) -> Option<(String,
         KeyboardState::Watching => return what_it_does(status, label),
     };
     Some((line.into(), Tone::Muted))
+}
+
+fn hold_line(
+    status: &HotkeyStatus,
+    hold: &Result<Option<Hotkey>, String>,
+    label: &str,
+) -> (String, Tone) {
+    match hold {
+        Err(reason) => (format!("{label} is not watched: {reason}"), Tone::Danger),
+        Ok(None) => (
+            "A key to hold while you talk, even Space. Tapping it still types.".into(),
+            Tone::Muted,
+        ),
+        // can't keep it to ourselves so it's gonna repeat into whatever's focused
+        Ok(Some(hotkey))
+            if !hotkey.is_modifier_only()
+                && status.keyboard == KeyboardState::Watching
+                && !status.blocking =>
+        {
+            let why = status.reason.as_deref().unwrap_or("it cannot be held back");
+            (
+                format!("Other apps get {label} too while you hold it: {why}."),
+                Tone::Warning,
+            )
+        }
+        Ok(Some(_)) => (
+            format!("Hold {label} while you talk. A tap works as usual."),
+            Tone::Muted,
+        ),
+    }
 }
 
 /// What the Discard row does, or why its shortcut is not taken.
@@ -541,6 +598,7 @@ mod tests {
             source: "keyboard".into(),
             key: key.into(),
             discard: String::new(),
+            hold_key: String::new(),
             keyboard: KeyboardState::Watching,
             blocking,
             reason: reason.map(Into::into),
@@ -566,6 +624,18 @@ mod tests {
         // Why it can't is left to `earwig status`.
         let unblocked = status("Ctrl+Space", false, Some("keyd holds the keyboard"));
         assert_eq!(what_it_does(&unblocked, "Ctrl+Space"), None);
+    }
+
+    #[test]
+    fn the_hold_row_warns_when_other_apps_get_the_key_too() {
+        let tone = |hold: &str, blocking| {
+            let hold = Ok(hold.parse().ok());
+            hold_line(&status("Super+Space", blocking, None), &hold, "").1
+        };
+        assert_eq!(tone("", false), Tone::Muted);
+        assert_eq!(tone("Space", true), Tone::Muted);
+        assert_eq!(tone("Space", false), Tone::Warning);
+        assert_eq!(tone("RightCtrl", false), Tone::Muted);
     }
 
     #[test]

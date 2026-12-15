@@ -15,6 +15,7 @@ use std::mem::MaybeUninit;
 use std::os::fd::OwnedFd;
 use std::os::unix::ffi::OsStrExt as _;
 use std::path::{Path, PathBuf};
+use std::rc::Rc;
 use std::time::{Duration, Instant};
 
 use rustix::event::{EventfdFlags, PollFd, PollFlags, Timespec};
@@ -28,7 +29,7 @@ use crate::Event;
 use crate::hotkey::Hotkey;
 use crate::key::{Held, Modifier, Side};
 use crate::listener::{Blocking, Shared, Snapshot, Status};
-use crate::matcher::{Edge, Mask};
+use crate::matcher::{Action, Edge, Mask, Withheld};
 
 const DEV_INPUT: &str = "/dev/input";
 /// How long a refused grab waits to retry; a busy keyboard waits for devices to change instead.
@@ -68,6 +69,7 @@ pub(crate) fn run(shared: &Shared, events: &mut dyn FnMut(Event) -> bool) -> io:
         inotify::WatchFlags::CREATE | inotify::WatchFlags::ATTRIB | inotify::WatchFlags::DELETE;
     inotify::add_watch(&notify, DEV_INPUT, watched)?;
     let mut keyboards = Keyboards::default();
+    let mut owed = None;
     for path in event_nodes() {
         keyboards.add(&path);
     }
@@ -78,7 +80,11 @@ pub(crate) fn run(shared: &Shared, events: &mut dyn FnMut(Event) -> bool) -> io:
         }
         keyboards.settle(&snapshot);
         shared.set_status(keyboards.status(&snapshot));
-        let ready = keyboards.wait(&notify, &shared.waker)?;
+        let deadline = shared.deadline();
+        if deadline.is_none() {
+            owed = None;
+        }
+        let ready = keyboards.wait(&notify, &shared.waker, deadline)?;
         if ready.waker {
             shared.waker.drain();
         }
@@ -98,9 +104,15 @@ pub(crate) fn run(shared: &Shared, events: &mut dyn FnMut(Event) -> bool) -> io:
         }
         // From the end, so removing one keeps the others' indices.
         for i in ready.keyboards.into_iter().rev() {
-            if !keyboards.read(i, shared, events) {
+            if !keyboards.read(i, &mut owed, shared, events) {
                 return Ok(());
             }
+        }
+        // after the reads, a release that's already queued up still counts as a tap
+        if let Some(action) = shared.expire()
+            && !keyboards.held_down(owed.take(), action, events)
+        {
+            return Ok(());
         }
     }
 }
@@ -165,6 +177,22 @@ struct Keyboards {
     keyboards: Vec<Keyboard>,
     /// Event nodes this process may not read.
     denied: BTreeSet<PathBuf>,
+}
+
+// a press we kept from the compositor. the next key might be on another
+// keyboard but this has gotta go out on the one it came from
+struct Owed {
+    clone: Rc<Uinput>,
+    code: u16,
+}
+
+impl Owed {
+    fn send(self) {
+        let press = [InputEvent::new(EV_KEY, self.code, 1), InputEvent::syn()];
+        if let Err(e) = self.clone.write(&press) {
+            log::warn!("hotkey: passing the hold key on: {e}");
+        }
+    }
 }
 
 /// What [`Keyboards::wait`] found readable.
@@ -265,8 +293,13 @@ impl Keyboards {
         }
     }
 
-    /// Block until something is readable or a refused grab is due again.
-    fn wait(&self, notify: &OwnedFd, waker: &Waker) -> io::Result<Ready> {
+    /// Block until something is readable, `deadline`, or a refused grab is due again.
+    fn wait(
+        &self,
+        notify: &OwnedFd,
+        waker: &Waker,
+        deadline: Option<Instant>,
+    ) -> io::Result<Ready> {
         #[derive(Clone, Copy)]
         enum Source {
             Waker,
@@ -295,12 +328,17 @@ impl Keyboards {
             .keyboards
             .iter()
             .any(|k| matches!(&k.grab, Grab::Refused { problem, .. } if *problem != Problem::Busy));
-        let timeout = Timespec {
-            tv_sec: i64::try_from(RETRY.as_secs()).unwrap_or(i64::MAX),
-            tv_nsec: 0,
-        };
+        let timeout = deadline
+            .map(|deadline| deadline.saturating_duration_since(Instant::now()))
+            .into_iter()
+            .chain(refused.then_some(RETRY))
+            .min()
+            .map(|timeout| Timespec {
+                tv_sec: i64::try_from(timeout.as_secs()).unwrap_or(i64::MAX),
+                tv_nsec: timeout.subsec_nanos().into(),
+            });
         loop {
-            match rustix::event::poll(&mut fds, refused.then_some(&timeout)) {
+            match rustix::event::poll(&mut fds, timeout.as_ref()) {
                 Ok(_) => break,
                 Err(rustix::io::Errno::INTR) => {}
                 Err(e) => return Err(e.into()),
@@ -331,7 +369,13 @@ impl Keyboards {
     }
 
     /// Reads all keyboard `i` has (dropping it if gone); false once `events` wants no more.
-    fn read(&mut self, i: usize, shared: &Shared, events: &mut dyn FnMut(Event) -> bool) -> bool {
+    fn read(
+        &mut self,
+        i: usize,
+        owed: &mut Option<Owed>,
+        shared: &Shared,
+        events: &mut dyn FnMut(Event) -> bool,
+    ) -> bool {
         let others = self.held_except(i);
         let keyboard = &mut self.keyboards[i];
         let mut buf = [InputEvent::default(); 64];
@@ -348,7 +392,7 @@ impl Keyboards {
                 }
             };
             for &event in &buf[..count] {
-                if !keyboard.event(event, others, shared, events) {
+                if !keyboard.event(event, others, owed, shared, events) {
                     return false;
                 }
             }
@@ -358,6 +402,25 @@ impl Keyboards {
             keyboard.ungrab();
         }
         true
+    }
+
+    fn held_down(
+        &self,
+        owed: Option<Owed>,
+        action: Action,
+        events: &mut dyn FnMut(Event) -> bool,
+    ) -> bool {
+        if let Some(owed) = owed {
+            let held = self.held_except(usize::MAX);
+            let ctrl_held = held.has(Modifier::Ctrl, Side::Either);
+            let out = passed_on(&[], true, action.mask, ctrl_held, 0, InputEvent::syn());
+            if !out.is_empty()
+                && let Err(e) = owed.clone.write(&out)
+            {
+                log::warn!("hotkey: masking the hold key: {e}");
+            }
+        }
+        action.event.is_none_or(events)
     }
 
     fn forward_leds(&self, i: usize) {
@@ -386,7 +449,7 @@ enum Problem {
 enum Grab {
     No,
     Held {
-        clone: Uinput,
+        clone: Rc<Uinput>,
         /// When the grab took hold (`CLOCK_MONOTONIC` µs); earlier events reached the compositor.
         since: i64,
     },
@@ -499,7 +562,10 @@ impl Keyboard {
             _ => Problem::Failed(format!("grabbing the keyboard: {e}")),
         })?;
         match set_up.create() {
-            Ok(clone) => Ok(Grab::Held { clone, since }),
+            Ok(clone) => Ok(Grab::Held {
+                clone: Rc::new(clone),
+                since,
+            }),
             Err(e) => {
                 let _ = self.device.grab(false);
                 Err(Problem::Failed(format!("creating a virtual keyboard: {e}")))
@@ -521,6 +587,7 @@ impl Keyboard {
         &mut self,
         event: InputEvent,
         others: Held,
+        owed: &mut Option<Owed>,
         shared: &Shared,
         events: &mut dyn FnMut(Event) -> bool,
     ) -> bool {
@@ -531,11 +598,11 @@ impl Keyboard {
             }
             (EV_SYN, SYN_REPORT) if self.dropping => {
                 self.dropping = false;
-                return self.resync(others, shared, events);
+                return self.resync(others, owed, shared, events);
             }
             (EV_SYN, SYN_REPORT) => self.end_frame(event, others),
             _ if self.dropping => {}
-            (EV_KEY, _) => return self.key(event, others, shared, events),
+            (EV_KEY, _) => return self.key(event, others, owed, shared, events),
             _ => self.frame.push(event),
         }
         true
@@ -545,6 +612,7 @@ impl Keyboard {
         &mut self,
         event: InputEvent,
         others: Held,
+        owed: &mut Option<Owed>,
         shared: &Shared,
         events: &mut dyn FnMut(Event) -> bool,
     ) -> bool {
@@ -561,9 +629,22 @@ impl Keyboard {
         let held = self.held(others).besides(key);
         self.down.set(event.code, edge != Edge::Up);
         let action = shared.edge(key, edge, held);
+        if action.withheld == Withheld::Send
+            && let Some(owed) = owed.take()
+        {
+            owed.send();
+        }
         let running = action.event.is_none_or(&mut *events);
-        if action.swallow && matches!(self.grab, Grab::Held { .. }) {
+        if action.swallow
+            && let Grab::Held { clone, .. } = &self.grab
+        {
             self.swallowed = true;
+            if action.withheld == Withheld::Keep {
+                *owed = Some(Owed {
+                    clone: Rc::clone(clone),
+                    code: event.code,
+                });
+            }
             if action.mask != Mask::None {
                 self.mask = action.mask;
                 self.release = event.code;
@@ -614,6 +695,7 @@ impl Keyboard {
     fn resync(
         &mut self,
         others: Held,
+        owed: &mut Option<Owed>,
         shared: &Shared,
         events: &mut dyn FnMut(Event) -> bool,
     ) -> bool {
@@ -628,6 +710,11 @@ impl Keyboard {
             let held = self.held(others).besides(key);
             self.down.set(code, false);
             let action = shared.edge(key, Edge::Up, held);
+            if action.withheld == Withheld::Send
+                && let Some(owed) = owed.take()
+            {
+                owed.send();
+            }
             running &= action.event.is_none_or(&mut *events);
             caught_up.push(InputEvent::new(EV_KEY, code, 0));
         }

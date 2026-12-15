@@ -9,7 +9,7 @@ pub mod linux;
 
 use std::sync::{LazyLock, Mutex, PoisonError};
 
-use earwig_keys::{Blocking, Event, Listener, Options, Status};
+use earwig_keys::{Blocking, Event, Hold, Listener, Options, Status};
 pub use earwig_keys::{Check, Hotkey, Recorded};
 
 use crate::config::HotkeyConfig;
@@ -33,6 +33,8 @@ static KEY: Mutex<Result<String, String>> = Mutex::new(Ok(String::new()));
 
 /// The discard shortcut [`configure`] watches, if any.
 static DISCARD: Mutex<String> = Mutex::new(String::new());
+
+static HOLD_KEY: Mutex<String> = Mutex::new(String::new());
 
 /// The session's `XDG_CURRENT_DESKTOP`, which decides what a lone Super key
 /// does.
@@ -66,8 +68,8 @@ pub fn sources(config: &HotkeyConfig, caps: &DesktopCaps) -> Vec<Box<dyn HotkeyS
     }
 }
 
-/// Watch [`HotkeyConfig::key`] and its [`discard`] shortcut from now on. A
-/// key that does not parse, or that [`Hotkey::check`] refuses, is not watched
+/// Watch [`HotkeyConfig::key`], its [`discard`] shortcut and the [`hold_key`]
+/// from now on. A key that does not parse, or that [`Hotkey::check`] refuses, is not watched
 /// until it is fixed.
 pub(crate) fn configure(config: &HotkeyConfig) -> Result<(), KeyError> {
     KEYBOARD.set_options(Options {
@@ -88,18 +90,53 @@ pub(crate) fn configure(config: &HotkeyConfig) -> Result<(), KeyError> {
         Ok(hotkey) => (hotkey, Ok(())),
         Err(e) => (None, Err(e)),
     };
+    let (hold, hold_result) = match hold_key(config) {
+        Ok(hold) => (hold, Ok(())),
+        Err(e) => {
+            log::error!("hotkey: hold_key: {e}");
+            (None, Err(e))
+        }
+    };
     let discard = discard(config)
         .unwrap_or_else(|e| {
             log::error!("hotkey: discard: {e}");
             None
         })
-        .filter(|_| hotkey.is_some());
+        .filter(|_| hotkey.is_some() || hold.is_some());
+    *HOLD_KEY.lock().unwrap_or_else(PoisonError::into_inner) =
+        hold.as_ref().map(ToString::to_string).unwrap_or_default();
     *DISCARD.lock().unwrap_or_else(PoisonError::into_inner) = discard
         .as_ref()
         .map(ToString::to_string)
         .unwrap_or_default();
-    KEYBOARD.set_hotkey(hotkey, discard);
-    result
+    let hold = hold.map(|hold| Hold {
+        // same deal as the hotkey, shift throws it away unless told otherwise
+        discard: match config.discard {
+            None => Some(hold.with_shift()).filter(|shifted| *shifted != hold),
+            Some(_) => discard.clone(),
+        },
+        after: config.hold_key_after(),
+        hotkey: hold,
+    });
+    KEYBOARD.set_hotkeys(hotkey, discard, hold);
+    result.and(hold_result)
+}
+
+pub fn hold_key(config: &HotkeyConfig) -> Result<Option<Hotkey>, KeyError> {
+    if config.hold_key.trim().is_empty() {
+        return Ok(None);
+    }
+    let hold: Hotkey = config.hold_key.parse()?;
+    if Some(&hold) == config.key.parse().ok().as_ref() {
+        let label = hold.label();
+        return Err(KeyError::Refused(format!(
+            "{label} is the shortcut already."
+        )));
+    }
+    match hold.check_hold() {
+        Check::Reject(reason) => Err(KeyError::Refused(reason)),
+        _ => Ok(Some(hold)),
+    }
 }
 
 /// [`HotkeyConfig::discard`] as earwig watches it: unset, the key with Shift
@@ -115,7 +152,7 @@ pub fn discard(config: &HotkeyConfig) -> Result<Option<Hotkey>, KeyError> {
         return Ok(None);
     }
     let discard: Hotkey = discard.parse()?;
-    if Some(&discard) == key.as_ref() {
+    if Some(&discard) == key.as_ref() || Some(&discard) == config.hold_key.parse().ok().as_ref() {
         let label = discard.label();
         return Err(KeyError::Refused(format!("{label} starts dictation.")));
     }
@@ -151,6 +188,11 @@ pub fn desktop() -> String {
 /// How the hotkey reaches earwig now, for [`crate::events::Status`].
 pub fn status() -> HotkeyStatus {
     let key = KEY.lock().unwrap_or_else(PoisonError::into_inner).clone();
+    let hold_key = HOLD_KEY
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .clone();
+    let holds = !hold_key.is_empty();
     let keyboard = KEYBOARD.status();
     let (state, mut reason) = match &keyboard {
         Status::Stopped => (KeyboardState::Stopped, Some(keyboard.to_string())),
@@ -164,7 +206,7 @@ pub fn status() -> HotkeyStatus {
         Status::Watching(_) => (KeyboardState::Watching, None),
     };
     let watched = match &key {
-        Ok(key) if key.is_empty() => {
+        Ok(key) if key.is_empty() && !holds => {
             reason = Some("no key set".into());
             false
         }
@@ -188,8 +230,9 @@ pub fn status() -> HotkeyStatus {
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .clone(),
+        hold_key,
         keyboard: state,
-        blocking: watched && keyboard == Status::Watching(Blocking::Yes),
+        blocking: (watched || holds) && keyboard == Status::Watching(Blocking::Yes),
         reason,
     }
 }
@@ -245,6 +288,7 @@ impl HotkeySource for Keyboard {
         KEYBOARD.run(|event| {
             let command = match event {
                 Event::Pressed => Command::Press,
+                Event::Held => Command::Hold,
                 Event::Released => Command::Release,
                 Event::Chord => Command::Chord,
                 Event::Discard => Command::Cancel,
@@ -281,6 +325,34 @@ mod tests {
         assert_eq!(discard_of("RightCtrl", None), Ok(Some(shifted)));
         assert_eq!(discard_of("Ctrl+Shift+F9", None), Ok(None), "Shift in it");
         assert_eq!(discard_of("", None), Ok(None));
+    }
+
+    #[test]
+    fn the_hold_key_may_be_one_that_types_but_not_the_hotkey() {
+        let hold_of = |key: &str, hold: &str| {
+            let config = HotkeyConfig {
+                key: key.into(),
+                hold_key: hold.into(),
+                ..HotkeyConfig::default()
+            };
+            hold_key(&config).map_err(|e| e.to_string())
+        };
+        let key = HotkeyConfig::DEFAULT_KEY;
+        assert_eq!(hold_of(key, ""), Ok(None));
+        assert_eq!(hold_of(key, "Space"), Ok(Some(hotkey("Space"))));
+        assert_eq!(hold_of("", "Space"), Ok(Some(hotkey("Space"))));
+        let label = hotkey(key).label();
+        assert_eq!(
+            hold_of(key, key),
+            Err(format!("{label} is the shortcut already."))
+        );
+        assert!(hold_of(key, "Hyper").is_err());
+        let config = HotkeyConfig {
+            hold_key: "F9".into(),
+            discard: Some("F9".into()),
+            ..HotkeyConfig::default()
+        };
+        assert!(super::discard(&config).is_err());
     }
 
     #[test]

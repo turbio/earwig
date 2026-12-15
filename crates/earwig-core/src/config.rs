@@ -6,6 +6,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use anyhow::Context as _;
 use serde::{Deserialize, Serialize};
@@ -57,6 +58,10 @@ pub struct HotkeyConfig {
     /// Throws the dictation in progress away. Unset, `key` with Shift added
     /// (none when Shift is in `key`); empty for none.
     pub discard: Option<String>,
+    // a key that still works as usual when tapped but dictates while it's
+    // held. empty for none
+    pub hold_key: String,
+    pub hold_key_ms: u64,
     /// Linux: keep the key from other apps and the compositor by grabbing the
     /// keyboards that have it. macOS and Windows always do.
     pub block: bool,
@@ -78,6 +83,17 @@ impl HotkeyConfig {
     pub const DEFAULT_KEY: &str = "Option+Space";
     #[cfg(windows)]
     pub const DEFAULT_KEY: &str = "Ctrl+Space";
+
+    // any shorter and you can't type with it
+    pub const MIN_HOLD_KEY_MS: u64 = 100;
+    pub const MAX_HOLD_KEY_MS: u64 = 3000;
+
+    pub fn hold_key_after(&self) -> Duration {
+        Duration::from_millis(
+            self.hold_key_ms
+                .clamp(Self::MIN_HOLD_KEY_MS, Self::MAX_HOLD_KEY_MS),
+        )
+    }
 }
 
 impl Default for HotkeyConfig {
@@ -87,6 +103,8 @@ impl Default for HotkeyConfig {
             hold_threshold_ms: 300,
             key: Self::DEFAULT_KEY.into(),
             discard: None,
+            hold_key: String::new(),
+            hold_key_ms: 400,
             block: true,
             portal: true,
             portal_trigger: "CTRL+space".into(),
@@ -516,6 +534,8 @@ fn schema_table() -> toml::Table {
             hold_threshold_ms: 0,
             key: String::new(),
             discard: Some(String::new()),
+            hold_key: String::new(),
+            hold_key_ms: 0,
             block: false,
             portal: false,
             portal_trigger: String::new(),

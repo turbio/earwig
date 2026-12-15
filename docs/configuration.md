@@ -19,6 +19,29 @@ says the model is `missing`, and `earwig daemon --headless` opens nothing. A
 `[model] model` path to a file that isn't there is said to be missing too, but
 the settings window doesn't open for it and nothing is downloaded in its place.
 
+## Hold shortcut
+
+A key that dictates while you hold it and otherwise works as usual, so it can
+be one you type with, such as Space. Record it under **Hold shortcut** in the
+settings window, or:
+
+```toml
+[hotkey]
+hold_key = "Space"
+hold_key_ms = 400
+```
+
+Once the key has been down for `hold_key_ms` (100 to 3000) the overlay shows
+and earwig listens until you let go, whatever the mode; nothing is typed.
+Let go sooner, or press another key, and it is typed as usual, though only
+then rather than as the key goes down, and holding it no longer repeats it.
+Shift added while you hold it throws the dictation away.
+
+Where earwig can't keep keys from other apps (keyd holds the keyboard, or
+`block = false`), a held Space reaches them too. `earwig status` says so, as
+does the settings window. The desktop's own shortcuts (the portal) have no
+hold key.
+
 ## Discard
 
 The shortcut with Shift added throws the dictation in progress away: add
